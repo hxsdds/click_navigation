@@ -10,4 +10,4 @@ bash scripts/build.sh
 source scripts/env.sh
 python3 scripts/doctor.py
 bash scripts/test.sh
-echo 'Deployment verified. Start: CLICK_NAV_GUI=true bash scripts/start_click_navigation.sh'
+echo 'Deployment verified. Start: CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh fleet'

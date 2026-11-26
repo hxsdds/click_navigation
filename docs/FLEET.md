@@ -1,10 +1,10 @@
 # 四机点击导航
 
 ```bash
-bash scripts/start_click_navigation.sh fleet
+CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh fleet
 ```
 
-在浏览器打开 [http://localhost:8765](http://localhost:8765)。四机模式默认使用 `CLICK_NAV_FLEET_MODE=concurrent`、`CLICK_NAV_DYNAMIC_SOURCE=sensor` 和 `CLICK_NAV_GUI=true`。Go2 从 `(-4,-6)` 出发，UAV1、UAV2、UAV3 从 `(-4,-4)`、`(-7,-4)`、`(-1,-4)` 起飞，PX4 系统 ID 依次为 1、2、3。普通飞行目标的高度范围为 1.2–9.3 m，坐标系为 `map`。
+在浏览器打开 [http://localhost:8765](http://localhost:8765)。四机模式默认使用 `CLICK_NAV_FLEET_MODE=concurrent`、`CLICK_NAV_DYNAMIC_SOURCE=sensor` 。可用 `CLICK_NAV_GUI=true` 打开 Gazebo 窗口。Go2 从 `(-4,-6)` 出发，UAV1、UAV2、UAV3 从 `(-4,-4)`、`(-7,-4)`、`(-1,-4)` 起飞，PX4 系统 ID 依次为 1、2、3。普通飞行目标的高度范围为 1.2–9.3 m，坐标系为 `map`。
 
 ## 四机验收
 

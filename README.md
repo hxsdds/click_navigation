@@ -10,7 +10,7 @@
 
 ```bash
 cd ~/work/click_navigation
-bash scripts/start_click_navigation.sh fleet
+CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh fleet
 ```
 
 等终端提示服务已启动，在 Windows 浏览器打开 [http://localhost:8765](http://localhost:8765)。保持终端运行，在终端按 `Ctrl+C` 结束仿真。首次安装见下面的“从 clone 到运行”。
@@ -43,7 +43,7 @@ cd click_navigation
 bash scripts/deploy.sh
 
 # 上面全部通过后再启动
-bash scripts/start_click_navigation.sh fleet
+CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh fleet
 ```
 
 `deploy.sh` 会使用 sudo 安装系统依赖，自动配置 Gazebo 官方软件源；ROS 2 Jazzy 需要事先安装。Agent 只启用导航所需功能，关闭不需要的 P2P，避免额外查找 `microxrcedds_client`。初次源码下载和编译可能耗时较长，不要因暂时没有输出就并行启动第二份安装。
@@ -79,17 +79,17 @@ python3 scripts/doctor.py
 bash scripts/start_click_navigation.sh       # Go2 + 一架 PX4
 bash scripts/start_click_navigation.sh dog   # 仅 Go2
 bash scripts/start_click_navigation.sh drone # 仅 PX4
-CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh fleet
+CLICK_NAV_GUI=true bash scripts/start_click_navigation.sh fleet  # 同时打开 Gazebo 窗口
 ```
 
-浏览器统一入口默认是 8765。四机内部使用 8766–8769，双机使用 8766–8767。可设置 `CLICK_NAV_PORT=8780` 更换浏览器入口。无窗口模式仍可从浏览器操作。可运行 `grep GL_RENDERER ~/.gz/rendering/ogre2.log` 查看 Gazebo 实际使用的渲染器。
+浏览器统一入口默认是 8765。四机内部使用 8766–8769，双机使用 8766–8767。可设置 `CLICK_NAV_PORT=8780` 更换浏览器入口。无窗口模式仍可从浏览器操作。Gazebo 窗口需要可用的 OpenGL 上下文。可运行 `grep GL_RENDERER ~/.gz/rendering/ogre2.log` 查看 Gazebo 实际使用的渲染器。
 
 ## 3. 浏览器怎么操作
 
 1. 在页面顶部选择设备，等待“设备已就绪”。四机路径为 `/dog/`、`/uav1/`、`/uav2/`、`/uav3/`，`/drone/` 兼容 UAV1。
 2. 点击地图，或在输入框指定 `x、y`；无人机还要指定**目标高度 z**。单位是米，坐标系为 `map`。
 3. 点击“预览目标”。预览只检查和规划，不会立即运动。被占据、未知、净空不足或不连通的点会被拒绝。
-4. 检查平面路线、三维航路与高度曲线，再点击“开始导航”。在 Gazebo 中可看到实际运动，可使用“Gazebo 跟随此机器人”。
+4. 检查平面路线、三维航路与高度曲线，再点击“开始导航”。有窗口时可在 Gazebo 中查看实际运动，并使用“Gazebo 跟随此机器人”。
 5. 以任务状态“已到达”和最终误差确认结果。点击取消后，等待“已取消”及停稳/Hold 确认。
 
 **无人机的“查看地图高度”只改变切片，不改变目标高度。** 普通目标 z 支持 1.2–9.3 m；层间隔为 0.3 m，例如输入查看 3 m 会显示 3.00–3.30 m 层，中心约 3.15 m。map 中 z 向上，不是距屋顶的相对高度。机器狗使用地面通行约束，主要要求 XY 到达。
