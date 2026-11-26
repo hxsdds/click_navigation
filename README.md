@@ -15,9 +15,30 @@ CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh fleet
 
 等终端提示服务已启动，在 Windows 浏览器打开 [http://localhost:8765](http://localhost:8765)。保持终端运行，在终端按 `Ctrl+C` 结束仿真。首次安装见下面的“从 clone 到运行”。
 
+## 2026-11-26 四机导航更新
+
+- 新增 `fleet` 模式。Go2 与三架 PX4 可在同一厂区中并发导航，依据共享状态和航路预约协调通行。队友状态过期时，Go2 停车，PX4 进入 Hold。
+- 切换到 v3 厂区地图，加入仿真激光雷达动态避障和在线改道，同时改进 Go2 的转向与停稳控制。单机和双机入口继续可用。
+- 在 WSL2 Ubuntu 24.04 上完成干净克隆与源码部署，10 个 ROS 包构建成功，70 项单元测试全部通过。Gazebo 实测覆盖四机并发到点、遇障改道和断流保护。 [更新记录](https://github.com/hxsdds/click_navigation/compare/b16b30a8baa7f59ad03cb12db86648b4affa23f1...a98f84f9663836fa918838fa05d8a39c2594fb00) · [验收记录](docs/VALIDATION.md)
+
+### 从旧版升级
+
+先在原终端按 `Ctrl+C` 停止仿真，再在已有的 `click_navigation` 目录中执行以下命令。更新会重新构建 Go2 控制器和 ROS 包。
+
+```bash
+git switch main
+git pull --ff-only origin main
+# 缺少 ros-jazzy-sensor-msgs-py 时，先运行 bash scripts/install_dependencies.sh
+bash scripts/build.sh
+source scripts/env.sh
+python3 scripts/doctor.py
+```
+
+已有的 PX4 v1.17.0 和 Agent v2.4.3 运行缓存可继续使用。自检通过后使用上面的四机启动命令。
+
 ## 1. 支持环境
 
-- Ubuntu 24.04 x86_64，ROS 2 Jazzy，Gazebo Harmonic；Windows 使用 WSL2 Ubuntu 24.04 和 WSLg。
+- Ubuntu 24.04 x86_64，ROS 2 Jazzy，Gazebo Harmonic；Windows 使用 WSL2 Ubuntu 24.04，有窗口模式使用 WSLg。
 - Python 3.12、CMake、C++ 编译工具和 colcon。
 - PX4 SITL `v1.17.0`，Micro XRCE-DDS Agent `v2.4.3`。匹配的 `px4_msgs` 源码已放入仓库，不另找最新版替换。
 - 默认只生成点击导航需要的 6 种 PX4 消息和 VehicleCommand 服务，消息字段未修改。完整上游消息源码保留；需要其它 PX4 接口时，使用 `PX4_MSGS_FULL_BUILD=1 bash scripts/build.sh`。
