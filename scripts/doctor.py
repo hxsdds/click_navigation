@@ -21,9 +21,22 @@ def main():
         checks.append(bool(passed))
         print(f'{"OK" if passed else "FAIL"}: {name}' + (f' — {detail}' if detail else ''))
     meta = json.loads((ROOT/'config/static_navigation_map.json').read_text())
-    for key in ('known_grid', 'ground_grid', 'world', 'octomap'):
+    map_keys = ('known_grid', 'ground_grid', 'world')
+    if 'octomap' in meta:
+        map_keys += ('octomap',)
+    for key in map_keys:
         f = ROOT/meta[key]['file']
         check(key, f.is_file() and hashlib.sha256(f.read_bytes()).hexdigest() == meta[key]['sha256'])
+    if meta.get('map_source') == 'gazebo_collision':
+        for path in (ROOT/'scripts', ROOT/'src/uav_dog_nav2/scripts'):
+            sys.path.insert(0, str(path))
+        try:
+            from click_nav_core import resolve_navigation_grid
+            resolve_navigation_grid(ROOT)
+        except (ImportError, OSError, ValueError, KeyError) as exc:
+            check('geometry map metadata and safety guard', False, str(exc))
+        else:
+            check('geometry map metadata and safety guard', True)
     packages = sorted(ROOT.glob('src/**/package.xml'))
     check('source packages', len(packages) >= 8, str(len(packages)))
     check('ROS-independent planner', (ROOT/'scripts/plan_3d.py').is_file())
@@ -38,7 +51,7 @@ def main():
               ', '.join(missing))
         for command in ('ros2', 'gz'):
             check(command, shutil.which(command) is not None)
-        for name in ('rclpy', 'numpy', 'px4_msgs.msg', 'control_input_msgs.msg', 'nav2_msgs.action'):
+        for name in ('rclpy', 'numpy', 'px4_msgs.msg', 'control_input_msgs.msg', 'nav2_msgs.action', 'sensor_msgs_py.point_cloud2'):
             try:
                 __import__(name)
                 check(name, True)

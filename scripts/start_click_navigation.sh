@@ -3,17 +3,22 @@
 set -eo pipefail
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 platform="${1:-both}"
-if [[ "$platform" == both ]]; then exec bash "$project_dir/scripts/start_click_navigation_both.sh"; fi
+if [[ "$platform" == both || "$platform" == fleet ]]; then
+    exec bash "$project_dir/scripts/start_click_navigation_both.sh" "$platform"
+fi
 port="${CLICK_NAV_PORT:-8765}"
-if [[ "$platform" != dog && "$platform" != drone ]]; then echo 'Usage: bash scripts/start_click_navigation.sh dog|drone' >&2; exit 2; fi
+if [[ "$platform" != dog && "$platform" != drone ]]; then echo 'Usage: bash scripts/start_click_navigation.sh [both|dog|drone|fleet]' >&2; exit 2; fi
 if pgrep -x px4 >/dev/null || pgrep -f '^gz sim ' >/dev/null; then
     echo 'A simulator is already running. Stop its launch terminal with Ctrl+C before starting this checkout.' >&2; exit 2
 fi
 set +u
 if [[ ! -f "$project_dir/install/local_setup.bash" ]]; then
-    echo 'Build this checkout first: bash scripts/build.sh' >&2; exit 2
+    echo 'Build this checkout first: bash scripts/build.sh' >&2
+    exit 2
 fi
 source "$project_dir/scripts/env.sh"
+source "$project_dir/scripts/configure_gazebo_gpu.sh"
+configure_gazebo_gpu
 deps_dir="${PX4_DEPS_DIR:-$project_dir/_deps}"
 cd "$project_dir"
 run_dir="test_artifacts/click_navigation/start_$(date +%Y%m%d_%H%M%S)"
@@ -40,7 +45,6 @@ if [[ "$platform" == dog ]]; then
     setsid ros2 launch uav_dog_sim chemical_plant.launch.py world_file:="$project_dir/$run_dir/chemical_plant_v4.world" server_config:="$project_dir/config/gz_click_shared.config" gui:="${CLICK_NAV_GUI:-true}" rviz:=false keyboard:=false external_sensors:=false camera_sensors:=false > "$run_dir/world.log" 2>&1 &
     pids+=("$!")
 else
-
     python3 scripts/prepare_px4_truth_model.py "$deps_dir/px4_runtime_v1.17.0/models/x500/model.sdf"
     setsid env PX4_PLANT_GUI="${CLICK_NAV_GUI:-true}" bash scripts/run_plant_world.sh > "$run_dir/world.log" 2>&1 &
     pids+=("$!")
@@ -54,7 +58,9 @@ else
     pids+=("$!")
     setsid env PX4_PARAM_CBRK_SUPPLY_CHK=894281 bash scripts/run_px4_in_plant.sh > "$run_dir/px4.log" 2>&1 &
     pids+=("$!")
-    setsid ros2 run ros_gz_bridge parameter_bridge '/px4/ground_truth/odometry@nav_msgs/msg/Odometry[gz.msgs.Odometry' > "$run_dir/bridge.log" 2>&1 &
+    setsid ros2 run ros_gz_bridge parameter_bridge \
+        '/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock' \
+        '/px4/ground_truth/odometry@nav_msgs/msg/Odometry[gz.msgs.Odometry' > "$run_dir/bridge.log" 2>&1 &
     pids+=("$!")
 fi
 extra=()

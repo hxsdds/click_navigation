@@ -27,7 +27,7 @@ printf 'deb [arch=%s signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg
     libgz-sim8-dev libgz-transport13-dev libgz-sensors8-dev libgz-plugin2-dev \
     ros-jazzy-ros-gz ros-jazzy-gz-ros2-control ros-jazzy-ros2-controllers \
     ros-jazzy-controller-manager ros-jazzy-controller-interface ros-jazzy-hardware-interface \
-    ros-jazzy-nav2-msgs ros-jazzy-xacro ros-jazzy-kdl-parser ros-jazzy-backward-ros \
+    ros-jazzy-nav2-msgs ros-jazzy-sensor-msgs-py ros-jazzy-xacro ros-jazzy-kdl-parser ros-jazzy-backward-ros \
     ros-jazzy-robot-state-publisher ros-jazzy-joint-state-publisher \
     ros-jazzy-joint-state-publisher-gui ros-jazzy-rviz2 ros-jazzy-rqt-graph
 echo 'System dependencies installed. Next: bash scripts/setup_px4.sh'

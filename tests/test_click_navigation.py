@@ -117,30 +117,58 @@ class ClickNavigationTests(unittest.TestCase):
 
     def test_dog_must_settle_and_error_is_checked_again(self):
         motion=core.DogMotion([[0,0,.5],[1,0,.5]],[1,0,.5],0)
-        self.assertFalse(motion.tick([.8,0,0],0)[2])
-        self.assertFalse(motion.tick([.8,0,0],1.9)[2])
-        self.assertTrue(motion.tick([.8,0,0],2.01)[2])
+        supported = self.dog_at_rest()
+        still_turning = core.DogFeedback(0., .2, 0., supported.wave, supported.foot_loads)
+        self.assertFalse(motion.tick([.8,0,0],0,supported)[2])
+        self.assertFalse(motion.tick([.8,0,0],2.,still_turning)[2])
+        self.assertFalse(motion.tick([.8,0,0],2.1,supported)[2])
+        self.assertTrue(motion.tick([.8,0,0],2.51,supported)[2])
         with self.assertRaisesRegex(ValueError,"settled"):
-            motion.tick([.4,0,0],2.1)
+            motion.tick([.4,0,0],2.6,supported)
 
-    def test_turn_and_drive_are_not_simultaneous(self):
-        m=core.DogMotion([[0,0,.5],[0,2,.5]],[0,2,.5],0)
-        self.assertEqual(m.tick([0,0,0],0)[:2],(0.,0.))
-        vx,yaw,done=m.tick([0,0,0],1.01)
-        self.assertEqual(vx,0.)
-        self.assertEqual(yaw,-.1)
-        self.assertFalse(done)
-        # A tick can always be suppressed externally; no blocking sleep/pulse.
-        self.assertEqual(m.tick([0,0,0],1.06)[:2],(0.,-.1))
+    @staticmethod
+    def dog_at_rest(*, tilt=0., foot_loads=(20., 20., 20., 20.)):
+        return core.DogFeedback(0., 0., tilt, (0., 1., 1., 1., 1.), foot_loads)
+
+    def test_dog_pivot_waits_for_actual_four_foot_support(self):
+        motion = core.DogMotion([[0,0,.5],[0,2,.5]], [0,2,.5], 0.)
+        supported = self.dog_at_rest()
+        unloaded = self.dog_at_rest(foot_loads=(20., 20., 3., 20.))
+        self.assertEqual(motion.tick([0,0,0],0.,supported)[:2], (0.,0.))
+        self.assertEqual(motion.tick([0,0,0],.5,unloaded)[:2], (0.,0.))
+        self.assertEqual(motion.tick([0,0,0],.7,supported)[:2], (0.,0.))
+        self.assertEqual(motion.tick([0,0,0],1.06,supported), (0.,-.1,False))
+        self.assertEqual(motion.tick([0,0,.04],1.47,supported)[:2], (0.,0.))
+        self.assertEqual(motion.tick([0,0,.10],2.,unloaded)[:2], (0.,0.))
+
+    def test_dog_tracks_shallow_heading_during_forward_motion(self):
+        supported = self.dog_at_rest()
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                motion = core.DogMotion([[0,0,.5],[10,0,.5]], [10,0,.5], 0.)
+                motion.tick([0,0,0],0.,supported)
+                self.assertEqual(motion.tick([0,0,sign*.09],.4,supported)[0], .08)
+                self.assertGreater(sign*motion.tick([1.5,0,sign*.09],4.,supported)[1], 0.)
+                self.assertEqual(motion.tick([3.,0,0],8.,supported), (.3,0.,False))
+
+    def test_dog_waits_for_support_before_departing_real_corner(self):
+        motion = core.DogMotion([[0,0,.5],[2,0,.5],[2,3,.5]], [2,3,.5], 0.)
+        supported = self.dog_at_rest()
+        motion.tick([0,0,0],0.,supported)
+        self.assertEqual(motion.tick([1.5,0,0],5.,supported)[0], .21)
+        self.assertEqual(motion.tick([1.90,0,0],8.,supported)[:2], (0.,0.))
+        self.assertEqual(motion.tick([1.92,0,0],8.5,self.dog_at_rest(tilt=.17))[:2], (0.,0.))
+        self.assertEqual(motion.tick([1.92,0,0],9.,supported)[:2], (0.,0.))
+        self.assertEqual(motion.tick([1.92,0,0],9.4,supported)[:2], (0.,-.1))
 
     def test_stationary_robot_times_out(self):
         m=core.DogMotion([[0,0,.5],[10,0,.5]],[10,0,.5],0)
-        m.tick([0,0,0],0)
-        with self.assertRaisesRegex(ValueError,"progress"):m.tick([0,0,0],31)
+        m.tick([0,0,0],0,self.dog_at_rest())
+        with self.assertRaisesRegex(ValueError,"progress"):m.tick([0,0,0],31,self.dog_at_rest())
 
     def test_heading_progress_does_not_count_as_stall(self):
         m=core.DogMotion([[0,0,.5],[-10,0,.5]],[-10,0,.5],0)
-        for i in range(40):m.tick([0,0,i*.08],i)
+        for i in range(40):m.tick([0,0,i*.08],i,self.dog_at_rest())
 
 
 if __name__=="__main__":unittest.main()

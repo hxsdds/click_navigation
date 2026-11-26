@@ -4,6 +4,7 @@ import json
 import itertools
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
 import numpy as np
 import plan_3d
@@ -17,7 +18,24 @@ TERMINAL = {"succeeded", "cancelled", "failed", "rejected"}
 
 def resolve_navigation_grid(root, override=None):
     root=Path(root)
-    if override:return root/override,None
+    if override:
+        path=root/override
+        suffix='_known_0p3.bin'
+        sidecar=Path(str(path)[:-len(suffix)]+'_metadata.json') if str(path).endswith(suffix) else None
+        if sidecar is None or not sidecar.exists():
+            return path,None
+        metadata=json.loads(sidecar.read_text(encoding='utf-8'))
+        ground=Path(str(path)[:-len(suffix)]+'_ground_0p3.bin')
+        for filename,key in ((path,'known_sha256'),(ground,'ground_sha256'),(root/metadata['world'],'world_sha256')):
+            if hashlib.sha256(filename.read_bytes()).hexdigest()!=metadata[key]:
+                raise ValueError(f'candidate {key} changed since generation')
+        if metadata.get('safety_guard_sha256'):
+            guard=Path(str(path)[:-len(suffix)]+'_safety_guard.npz')
+            if hashlib.sha256(guard.read_bytes()).hexdigest()!=metadata['safety_guard_sha256']:
+                raise ValueError('candidate safety guard changed since validation')
+        if metadata['cell_m']!=CELL or tuple(metadata['shape'])!=SHAPE or metadata['origin']!=ORIGIN.tolist():
+            raise ValueError('candidate metadata does not match navigation grid contract')
+        return path,metadata
     metadata=json.loads((root/'config/static_navigation_map.json').read_text())
     for field in ('known_grid','ground_grid','world'):
         path=root/metadata[field]['file']
@@ -25,6 +43,17 @@ def resolve_navigation_grid(root, override=None):
             raise ValueError(f'{field} changed since map validation; rebuild and validate the map')
     if metadata['cell_m']!=CELL or tuple(metadata['shape'])!=SHAPE or metadata['origin']!=ORIGIN.tolist():
         raise ValueError('map metadata does not match navigation grid contract')
+    if metadata.get('map_source')=='gazebo_collision':
+        candidate_path,candidate=resolve_navigation_grid(root,metadata['known_grid']['file'])
+        if candidate is None or candidate.get('map_source')!='gazebo_collision' or not candidate.get('safety_guard_sha256'):
+            raise ValueError('geometry map requires its validated safety guard and metadata')
+        sidecar=Path(str(candidate_path)[:-len('_known_0p3.bin')]+'_metadata.json')
+        if (candidate['world_sha256']!=metadata['world']['sha256'] or
+                candidate['ground_sha256']!=metadata['ground_grid']['sha256'] or
+                candidate['safety_guard_sha256']!=metadata.get('safety_guard_sha256') or
+                hashlib.sha256(sidecar.read_bytes()).hexdigest()!=metadata.get('source_metadata_sha256')):
+            raise ValueError('geometry map manifest differs from its validated candidate')
+        return candidate_path,metadata
     return root/metadata['known_grid']['file'],metadata
 
 def wrap(x):
@@ -58,6 +87,28 @@ def target_coordinates(data, platform):
     if platform=='drone' and not 1.2<=target[2]<=9.3:
         raise ValueError('goal: flight height must be between 1.2 and 9.3 m; landing is not a navigation goal')
     return target
+
+
+class FlightWatchdog:
+    """Track motion deadlines on the same clock as the flight trajectory."""
+
+    def __init__(self, sim_time, pose):
+        self.started_at = sim_time
+        self.reset_progress(sim_time, pose)
+
+    def reset_progress(self, sim_time, pose):
+        self.progress_at = sim_time
+        self.progress_pose = list(pose)
+
+    def check_duration(self, sim_time, route_length, speed):
+        if sim_time - self.started_at > max(180., route_length / speed * 2.5 + 60.):
+            raise ValueError("flight timeout")
+
+    def check_progress(self, sim_time, pose):
+        if math.dist(pose, self.progress_pose) > .15:
+            self.reset_progress(sim_time, pose)
+        if sim_time - self.progress_at > 30.:
+            raise ValueError("flight stopped making progress")
 
 
 class FlightTrajectory:
@@ -98,6 +149,7 @@ class GridMap:
         if not np.isin(self.states,[0,1,2]).all():
             raise ValueError("invalid map state")
         self.map_id = hashlib.sha256(raw).hexdigest()
+        self.known_grid_id = self.map_id
         self.platform = platform
         self.radius = .65 if platform == "dog" else .95
         self.blocked = inflate(self.states != 1,self.radius,CELL,
@@ -110,6 +162,7 @@ class GridMap:
             self.blocked[:,:,:4]=True;self.blocked[:,:,32:]=True
         self.ground_states=None
         self.ground_projection_id=None
+        self.safety_guard=None
         ground_file=Path(str(filename).replace('_known_0p3.bin','_ground_0p3.bin'))
         if ground_file!=Path(filename) and ground_file.exists():
             ground=np.frombuffer(ground_file.read_bytes(),dtype=np.uint8)
@@ -121,6 +174,27 @@ class GridMap:
                 self.blocked[:]=True;self.physical[:]=True
                 for mask,radius in ((self.blocked,.65),(self.physical,.35)):
                     mask[:,:,1]=inflate((self.ground_states!=1)[:,:,None],radius,CELL,vertical_radius=0)[:,:,0]
+        suffix='_known_0p3.bin'
+        sidecar=Path(str(filename)[:-len(suffix)]+'_metadata.json') if str(filename).endswith(suffix) else None
+        if sidecar is not None and sidecar.exists():
+            metadata=json.loads(sidecar.read_text(encoding='utf-8'))
+            guard_id=metadata.get('safety_guard_sha256')
+            if guard_id:
+                guard_path=Path(str(filename)[:-len(suffix)]+'_safety_guard.npz')
+                if hashlib.sha256(guard_path.read_bytes()).hexdigest()!=guard_id:
+                    raise ValueError('candidate safety guard changed since validation')
+                if self.known_grid_id!=metadata['known_sha256'] or self.ground_projection_id!=metadata['ground_sha256']:
+                    raise ValueError('candidate grid does not match safety metadata')
+                with np.load(guard_path,allow_pickle=False) as guard:
+                    data=guard['dog' if platform=='dog' else 'drone']
+                    expected=SHAPE[:2] if platform=='dog' else SHAPE
+                    if data.shape!=expected or not np.isin(data,[0,1]).all():raise ValueError('invalid safety guard')
+                    if platform=='dog':
+                        self.safety_guard=np.zeros(SHAPE,dtype=bool);self.safety_guard[:,:,1]=data.astype(bool)
+                    else:self.safety_guard=data.astype(bool)
+                self.blocked |= self.safety_guard;self.physical |= self.safety_guard
+                contract='uav-dog-geometry-v1:'+':'.join((self.known_grid_id,self.ground_projection_id,guard_id,metadata['world_sha256']))
+                self.map_id=hashlib.sha256(contract.encode()).hexdigest()
 
     def index(self, point):
         return tuple(np.floor((np.asarray(point)-ORIGIN)/CELL).astype(int))
@@ -276,89 +350,151 @@ class GridMap:
         if not 0<=k<SHAPE[2]: raise ValueError("height outside map")
         raw=self.states[:,:,k]
         clearance_available=self.platform!='dog' or k==1
-        same_occ=inflate((raw==2)[:,:,None],.35 if self.platform=='dog' else .65,CELL,vertical_radius=0)[:,:,0]
-        same_unknown=inflate((raw==0)[:,:,None],.35 if self.platform=='dog' else .65,CELL,vertical_radius=0)[:,:,0]
+        ground_view=self.platform=='dog' and k==1 and self.ground_states is not None
+        shown=self.ground_states if ground_view else raw
+        layer_kind='ground_band' if ground_view else 'voxel_slice' if clearance_available else 'unavailable'
+        same_occ=inflate((shown==2)[:,:,None],.35 if self.platform=='dog' else .65,CELL,vertical_radius=0)[:,:,0]
+        same_unknown=inflate((shown==0)[:,:,None],.35 if self.platform=='dog' else .65,CELL,vertical_radius=0)[:,:,0]
         # Exclusive display reasons on raw free cells: body, unknown in this
         # slice, other-height/boundary body clearance, tracking reserve.
         reason=np.zeros(raw.shape,dtype=np.uint8)
-        reason[(raw==1)&self.blocked[:,:,k]]=4
-        reason[(raw==1)&self.physical[:,:,k]]=3
-        reason[(raw==1)&self.physical[:,:,k]&same_unknown]=2
-        reason[(raw==1)&self.physical[:,:,k]&same_occ]=1
+        reason[(shown==1)&self.blocked[:,:,k]]=4
+        reason[(shown==1)&self.physical[:,:,k]]=3
+        reason[(shown==1)&self.physical[:,:,k]&same_unknown]=2
+        reason[(shown==1)&self.physical[:,:,k]&same_occ]=1
+        if getattr(self,'safety_guard',None) is not None:
+            reason[(shown==1)&self.safety_guard[:,:,k]]=5
         if not clearance_available:reason[:]=0
-        return {"map_id":self.map_id,"frame":"map","cell":CELL,
+        return {"map_id":self.map_id,"known_grid_id":getattr(self,'known_grid_id',self.map_id),"map_source":getattr(self,'map_source','sensor_octomap'),"frame":"map","cell":CELL,
                 "origin":ORIGIN.tolist(),"width":SHAPE[0],"height":SHAPE[1],
                 "platform":self.platform,"slice_index":k,"slice_bounds":[k*CELL,(k+1)*CELL],
                 "ground_projection_id":self.ground_projection_id,
                 "clearance_available":clearance_available,
+                "planning_layer_kind":layer_kind,
+                "planning_layer_bounds_m":[.15,.90] if ground_view else [k*CELL,(k+1)*CELL] if clearance_available else None,
+                "planning_states":shown.T.ravel().tolist(),
                 "ground_band_m":[.15,.90] if getattr(self,'ground_states',None) is not None else None,
                 "slice_center":(k+.5)*CELL,"planning_radius":self.radius,
                 "physical_radius":.35 if self.platform=='dog' else .65,
                 "reason_labels":{"1":"机体净空：本层障碍","2":"机体净空：本层未知",
-                                 "3":"机体净空：其他高度或地图边界","4":"跟踪与规划余量"},
+                                 "3":"机体净空：地图边界" if ground_view else "机体净空：其他高度或地图边界","4":"跟踪与规划余量",
+                                 "5":"网格内物理净空不足或尚未证明安全"},
                 "reasons":reason.T.ravel().tolist(),
                 "z":z,"states":self.states[:,:,k].T.ravel().tolist(),
                 "blocked":(self.blocked[:,:,k] if clearance_available else np.zeros(raw.shape,bool)).T.ravel().astype(int).tolist()}
 
+@dataclass(frozen=True)
+class DogFeedback:
+    """Odometry, gait state and Gazebo foot reaction magnitudes in newtons."""
+    speed: float
+    yaw_rate: float
+    tilt: float
+    wave: tuple | None
+    foot_loads: tuple | None
+
+    @property
+    def settled(self):
+        return (self.speed < .05 and abs(self.yaw_rate) < .12 and self.tilt < .13
+                and (self.wave is None or self.wave == (0., 1., 1., 1., 1.))
+                and (self.foot_loads is None or min(self.foot_loads) >= 6.))
+
+
 class DogMotion:
-    """Verified stop/turn/drive pulse timing, interruptible at every tick."""
+    """Follow planner segments and gate pivots and stops on measured support."""
     def __init__(self,path,target,now,speed=.30,yaw_speed=.10):
-        self.speed,self.yaw_speed=speed,yaw_speed
-        self.points = execution_points([p[:2] for p in path])
-        self.points[-1] = list(target[:2])
+        self.speed, self.yaw_speed = min(speed, .30), min(yaw_speed, .10)
         self.target = list(target[:2])
+        self.points = []
+        for point in [*path[:-1], target]:
+            if not self.points or math.dist(point[:2], self.points[-1]) > 1e-6:
+                self.points.append(list(point[:2]))
         self.index = 1 if len(self.points)>1 else 0
-        self.phase,self.until = "choose",now
-        self.yaw_command,self.vx_command = 0.,0.
+        self.phase = "brake"
+        self.stable_since = None
+        self.turn_until = now
+        self.turn_direction = 0.
+        self.steering = False
         self.settle_at = None
         self.progress_at,self.progress_pose = now,None
         length = sum(math.dist(a,b) for a,b in zip(self.points[:-1],self.points[1:]))
-        self.deadline = now+max(120.,length/.12+len(self.points)*20.)
+        self.deadline = now + max(120., length / .08 + len(self.points) * 50.)
 
-    def tick(self,pose,now):
+    def tick(self,pose,now,feedback):
         if now>self.deadline: raise ValueError("navigation timeout")
         x,y,yaw = pose
-        if self.progress_pose is None or math.dist([x,y],self.progress_pose[:2])>.05 or abs(wrap(yaw-self.progress_pose[2]))>.05:
+        position = [x, y]
+        if self.progress_pose is None or math.dist(position,self.progress_pose[:2])>.05 or abs(wrap(yaw-self.progress_pose[2]))>.05:
             self.progress_pose,self.progress_at = list(pose),now
         if now-self.progress_at>30: raise ValueError("robot stopped making progress")
         if self.settle_at is not None:
-            if now-self.settle_at<2: return 0.,0.,False
-            if math.dist([x,y],self.target)>=.35: raise ValueError("settled goal error exceeds 0.35 m")
-            return 0.,0.,True
-        if self.phase!="choose" and now<self.until:
-            return self.vx_command,self.yaw_command,False
-        if self.phase=="before_turn":
-            self.phase,self.until = "turn",now+self.turn_time
-            self.vx_command,self.yaw_command = 0.,self.turn_sign*self.yaw_speed
-            return 0.,self.yaw_command,False
-        if self.phase=="turn":
-            self.phase,self.until = "after_turn",now+.8
-            self.vx_command,self.yaw_command = 0.,0.
-            return 0.,0.,False
-        self.phase = "choose"
+            stable = self.confirm_support(now, feedback)
+            if stable < .4 or now - self.settle_at < 2.:
+                return 0., 0., False
+            if math.dist(position,self.target)>=.35: raise ValueError("settled goal error exceeds 0.35 m")
+            return 0., 0., True
+
         point = self.points[self.index]
-        final = self.index==len(self.points)-1
-        corner = False
-        if not final and self.index>0:
-            a,b = self.points[self.index-1],self.points[self.index+1]
-            corner = abs(wrap(math.atan2(point[1]-a[1],point[0]-a[0])-math.atan2(b[1]-point[1],b[0]-point[0])))>.01
-        distance = math.dist([x,y],point)
-        if distance<(.25 if final else .12 if corner else .45):
-            if final: self.settle_at = now
-            else: self.index+=1
-            self.vx_command,self.yaw_command = 0.,0.
-            return 0.,0.,False
-        error = wrap(math.atan2(point[1]-y,point[0]-x)-yaw)
-        if abs(error)>.08:
-            self.turn_time = min(2.,max(.2,(abs(error)-.08)/self.yaw_speed))
-            self.turn_sign = -1. if error>0 else 1.
-            self.phase,self.until = "before_turn",now+1.
-            self.vx_command,self.yaw_command = 0.,0.
-        else:
-            self.phase,self.until = "drive",now+.4
-            self.vx_command = min(.15,self.speed) if (final or corner) and distance<.8 else self.speed
-            self.yaw_command = 0.
-        return self.vx_command,self.yaw_command,False
+        final = self.index == len(self.points)-1
+        distance = math.dist(position, point)
+        if distance < (.22 if final else .13):
+            self.phase, self.stable_since = "brake", None
+            self.steering = False
+            if final:
+                self.settle_at = now
+                self.confirm_support(now, feedback)
+            else:
+                self.index += 1
+            return 0., 0., False
+
+        aim = self.lookahead(position, point)
+        error = wrap(math.atan2(aim[1]-y, aim[0]-x) - yaw)
+        if self.phase == "turn":
+            if (now < self.turn_until and feedback.tilt < .15 and
+                    abs(error) > .08 and error * self.turn_direction > 0):
+                return 0., -self.turn_direction * self.yaw_speed, False
+            self.phase, self.stable_since = "brake", None
+            return 0., 0., False
+
+        if self.phase == "brake":
+            if self.confirm_support(now, feedback) < .35:
+                return 0., 0., False
+            if abs(error) > .14:
+                # End each pivot with a new support check before turning again.
+                self.phase, self.turn_until = "turn", now + .40
+                self.turn_direction = math.copysign(1., error)
+                return 0., -self.turn_direction * self.yaw_speed, False
+            self.phase = "drive"
+
+        if abs(error) > .38 or feedback.tilt >= .16:
+            self.phase, self.stable_since = "brake", None
+            self.steering = False
+            return 0., 0., False
+
+        self.steering = abs(error) > (.026 if self.steering else .055)
+        if self.steering:
+            # Go2 fades yaw at walking speed, and Inputs.rx reverses map yaw.
+            rate = max(-self.yaw_speed, min(self.yaw_speed, .9*error - .15*feedback.yaw_rate))
+            return min(.08, self.speed), -rate, False
+        speed = min(self.speed, max(.08, .42*distance))
+        return speed, 0., False
+
+    def confirm_support(self, now, feedback):
+        if not feedback.settled:
+            self.stable_since = None
+            return 0.
+        if self.stable_since is None:
+            self.stable_since = now
+        return now - self.stable_since
+
+    def lookahead(self, position, point):
+        if self.index == 0:
+            return point
+        start = self.points[self.index-1]
+        length = math.dist(start, point)
+        direction = [(b-a)/length for a,b in zip(start, point)]
+        along = sum((p-a)*d for p,a,d in zip(position, start, direction))
+        ahead = min(length, max(0., along) + 1.5)
+        return [a + ahead*d for a,d in zip(start, direction)]
 
     def deviation(self,pose):
         return min((segment_distance(pose[:2],a,b) for a,b in zip(self.points[:-1],self.points[1:])),default=0.)

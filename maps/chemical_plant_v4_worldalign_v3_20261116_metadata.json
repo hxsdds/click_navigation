@@ -1,0 +1,44 @@
+{
+  "map_source": "gazebo_collision",
+  "world": "worlds/chemical_plant_v4.world",
+  "world_sha256": "16962074e43f753f286e00659faae1cd13d5b10c11084f3f8dd554c65a969614",
+  "generator": "scripts/build_world_navigation_grid.py",
+  "generator_sha256": "c5b0b44960231695d6fd6f675fdc55918eca75c2e95f5785d17f1169b66fae50",
+  "origin": [
+    -52.0,
+    -40.0,
+    0.0
+  ],
+  "cell_m": 0.3,
+  "shape": [
+    346,
+    266,
+    36
+  ],
+  "ground_band_m": [
+    0.15,
+    0.9
+  ],
+  "ground_support_roi_xy": [
+    -50.0,
+    50.0,
+    -40.0,
+    40.0
+  ],
+  "ground_support_policy": "non-floor collision above z=0 and below 0.15 m is unknown terrain unless occupied in the ground band",
+  "static_collision_count": 52,
+  "shapes": {
+    "box": 46,
+    "cylinder": 6
+  },
+  "dynamic_models_included": false,
+  "known_sha256": "b83d0e0844f47aba9ba1a68fbb62264615edbaa20869e64ed9dfb2cc3a99a232",
+  "ground_sha256": "71b259863303304239f643f500070e70d2c2d23be193083c4aa1bc76c594dd6e",
+  "safety_guard_sha256": "f8cbb78df77f8c5ab1659f67d6b907f83b3bd4fad7961dc8356febb2b36977d1",
+  "safety_guard_provenance": {
+    "comparison_sha256": "c02241545de17774659382e0025f69163ef0d8f4fd359bced74fc5e165cf49ea",
+    "comparison_masks_sha256": "cc0f3417b49a9907b3ac60e7e1069c16ed839af7c78161aa32b15f0af8b0b03f",
+    "proof_report_sha256": "4ed58dace66ab89311a153741f3b181474ab0a7cfaf8a99fa2fc8e95a8a1d23d",
+    "method": "reject cells containing physical-clearance counterexamples or lacking a subdivision proof"
+  }
+}

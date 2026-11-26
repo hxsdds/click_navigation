@@ -1,6 +1,6 @@
 {
-  "version": "chemical_plant_v4_static11",
-  "created_utc": "2026-11-09T06:28:27.503390+00:00",
+  "version": "chemical_plant_v4_worldalign_v3_20261116",
+  "map_source": "gazebo_collision",
   "frame": "map",
   "cell_m": 0.3,
   "origin": [
@@ -13,29 +13,26 @@
     266,
     36
   ],
-  "octomap_resolution_m": 0.15,
   "ground_obstacle_band_m": [
     0.15,
     0.9
   ],
+  "ground_support_policy": "non-floor collision above z=0 and below 0.15 m is unknown terrain unless occupied in the ground band",
   "static_map_only": true,
   "localization_source": "Gazebo ground-truth TF; not independent localization SLAM",
-  "qa_evidence": "docs/evidence/map11_qa.json",
-  "planning_evidence": "docs/evidence/planning11_optimized.json",
-  "octomap": {
-    "file": "maps/chemical_plant_v4_static11.bt",
-    "sha256": "dfa9be84ace79cbbcf7a8920dfaaccab32c888696cd067e828485f5fac7d0190"
-  },
   "known_grid": {
-    "file": "maps/chemical_plant_v4_static11_known_0p3.bin",
-    "sha256": "70042553f00624008d42dc52a0f2f6a61c893f5c09607fcff22289d32f9f5310"
+    "file": "maps/chemical_plant_v4_worldalign_v3_20261116_known_0p3.bin",
+    "sha256": "b83d0e0844f47aba9ba1a68fbb62264615edbaa20869e64ed9dfb2cc3a99a232"
   },
   "ground_grid": {
-    "file": "maps/chemical_plant_v4_static11_ground_0p3.bin",
-    "sha256": "10e47f8d247e9095e4d6a585ddd6c87951a037a375e317efa871e6998e4916be"
+    "file": "maps/chemical_plant_v4_worldalign_v3_20261116_ground_0p3.bin",
+    "sha256": "71b259863303304239f643f500070e70d2c2d23be193083c4aa1bc76c594dd6e"
   },
   "world": {
     "file": "worlds/chemical_plant_v4.world",
     "sha256": "16962074e43f753f286e00659faae1cd13d5b10c11084f3f8dd554c65a969614"
-  }
+  },
+  "safety_guard_sha256": "f8cbb78df77f8c5ab1659f67d6b907f83b3bd4fad7961dc8356febb2b36977d1",
+  "navigation_map_id": "c7b5a0af5ec6c199007cdf739e033bd567c82bf8be348e4c8673af2460069448",
+  "source_metadata_sha256": "bbc0d9eb54f2b7376433f84a3458dbeec6bc364f1ff3550791b845cd1b55a6cb"
 }

@@ -1,5 +1,22 @@
 # 独立点击导航项目验收记录
 
+## 2026-11-26 四机版独立部署复测
+
+从公开的 `main` 克隆到独立的 WSL2 Ubuntu 24.04 Linux 目录，再合入四机导航。使用系统已有的 ROS 2 Jazzy 和 Gazebo Harmonic。从固定上游版本源码构建 PX4 SITL v1.17.0 与 Micro XRCE-DDS Agent v2.4.3，重新编译 10 个 ROS 包。58 个系统依赖包可解析，`doctor.py` 通过，70 项单元测试通过。
+
+所有导航用例在 Gazebo/SITL 中运行，使用地图 `chemical_plant_v4_worldalign_v3_20261116`。以下运动测试使用无窗口模式。
+
+| 用例 | 结果 |
+| --- | --- |
+| 四机传感器感知 | 四路输入持续更新。Go2 检测到移动障碍后让行并沿原路到点。UAV1 检测到障碍、在线改道、到点并确认 Hold。 |
+| 并发传感器模式 | Go2 和三架 PX4 同时运动并到达目标。浏览器的四台设备页面及 `/drone/` 兼容入口可访问。 |
+| 串行控制隔离 | UAV1、UAV2、UAV3 分别到点并确认 Hold，Gazebo 真值误差为 0.087、0.044、0.041 m；Go2 停稳，里程计误差 0.219 m。 |
+| 空地通信 | 12 条有向 DDS 链路通过。验证短时延、过期或乱序帧拒收、链路恢复以及断流之后的 Go2 停车和 UAV1 Hold。 |
+| 双机兼容 | 无效目标拒绝、预览和运动取消、Go2 和 PX4 各一次到点均通过。对四条运动或取消轨迹做 3 cm 插值审计，未发现地图禁行采样。 |
+
+从下载到运行见 [README](../README.md)，四机验收入口见 [四机点击导航](FLEET.md)。
+
+
 ## 2026-11-12：trytry 从源码部署复测
 
 在 `D:/wsl_museum/trytry/click_navigation` 从 GitHub 重新 clone。初始目录没有 `_deps/`、`build/`、`install/`；未导入旧项目的 PX4/Agent 二进制或编译产物。系统已有 Ubuntu 24.04 / ROS 2 Jazzy，首次安装了 Gazebo Harmonic 及开发依赖，因此本次属于已有 ROS 基础上的全新项目部署，并非空白操作系统验证。

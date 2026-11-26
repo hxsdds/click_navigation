@@ -48,10 +48,11 @@ def main():
         return {"x":x,"y":y,"frame":"map","map_id":mapid,"execute":execute,**extra}
     with urllib.request.urlopen(args.url+'/api/map') as r:mapview=json.load(r)
     negative=[('outside',100,0)]
-    for label,predicate in [('unknown',lambda i:mapview['states'][i]==0),
-                            ('occupied',lambda i:mapview['states'][i]==2),
-                            ('clearance',lambda i:mapview['states'][i]==1 and mapview['blocked'][i])]:
-        i=next(i for i in range(len(mapview['states'])) if predicate(i))
+    states=mapview['planning_states']
+    for label,predicate in [('unknown',lambda i:states[i]==0),
+                            ('occupied',lambda i:states[i]==2),
+                            ('clearance',lambda i:states[i]==1 and mapview['blocked'][i])]:
+        i=next(i for i in range(len(states)) if predicate(i))
         negative.append((label,mapview['origin'][0]+(i%mapview['width']+.5)*mapview['cell'],
                         mapview['origin'][1]+(i//mapview['width']+.5)*mapview['cell']))
     for name,x,y in negative:

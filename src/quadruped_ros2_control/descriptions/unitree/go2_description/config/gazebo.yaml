@@ -87,6 +87,7 @@ ocs2_quadruped_controller:
 unitree_guide_controller:
   ros__parameters:
     update_rate: 200  # Hz
+    foot_force_interfaces: [FR_foot_force, FL_foot_force, RR_foot_force, RL_foot_force]
     # Trot limits. Every value can be changed at runtime with
     #   ros2 param set /unitree_guide_controller trot_vx_max 0.30
     # without restarting the simulation. The values below are the verified

@@ -1,8 +1,8 @@
-# 浏览器点击导航：Go2 机器狗 + PX4 无人机
+# Go2 与三架 PX4 的浏览器点击导航
 
-在浏览器中指定目标，先预览路径，再让 Gazebo 中的 Go2 机器狗或 PX4 x500 无人机运动到目标。两个平台在同一个厂区世界中运行，同一时刻执行一个运动任务。
+在浏览器中设定目标并预览路径，让 Go2 机器狗和最多三架 PX4 x500 在同一个 Gazebo 厂区中导航。四机模式默认交换空地状态、预约航路，并用仿真激光雷达识别临时障碍。
 
-这是从 `uav_dog_plume` 中提取的独立工作空间，包含点击导航、机器狗步态控制、机器人模型、仿真世界、正式三维静态地图及测试。**不需要原项目目录，也不需要原项目的 build/install。** 仍保留 `uav_dog_nav2`、`uav_dog_sim` 等 ROS 包名，以兼容已有接口；当前规划器是自定义静态三维规划器，不是完整 Nav2 栈。
+仓库可独立部署，包含点击导航、Go2 步态控制、机器人模型、仿真世界、正式三维地图和验收脚本。沿用 `uav_dog_nav2`、`uav_dog_sim` 等 ROS 包名和自定义栅格规划器。
 
 ## 日常启动
 
@@ -10,7 +10,7 @@
 
 ```bash
 cd ~/work/click_navigation
-CLICK_NAV_GUI=true bash scripts/start_click_navigation.sh
+bash scripts/start_click_navigation.sh fleet
 ```
 
 等终端提示服务已启动，在 Windows 浏览器打开 [http://localhost:8765](http://localhost:8765)。保持终端运行，在终端按 `Ctrl+C` 结束仿真。首次安装见下面的“从 clone 到运行”。
@@ -43,7 +43,7 @@ cd click_navigation
 bash scripts/deploy.sh
 
 # 上面全部通过后再启动
-CLICK_NAV_GUI=true bash scripts/start_click_navigation.sh
+bash scripts/start_click_navigation.sh fleet
 ```
 
 `deploy.sh` 会使用 sudo 安装系统依赖，自动配置 Gazebo 官方软件源；ROS 2 Jazzy 需要事先安装。Agent 只启用导航所需功能，关闭不需要的 P2P，避免额外查找 `microxrcedds_client`。初次源码下载和编译可能耗时较长，不要因暂时没有输出就并行启动第二份安装。
@@ -73,19 +73,20 @@ python3 scripts/doctor.py
 
 **clone 后不会得到被 Git 忽略的 `_deps/`、`build/`、`install/`，必须执行准备和构建步骤。** 是否可以跳过准备应以当前目录的 `doctor.py` 全部通过为准，不能根据别的工作空间运行成功来判断。
 
-### 只启动一个平台 / 无 GUI
+### 启动模式
 
 ```bash
-bash scripts/start_click_navigation.sh dog
-bash scripts/start_click_navigation.sh drone
-CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh
+bash scripts/start_click_navigation.sh       # Go2 + 一架 PX4
+bash scripts/start_click_navigation.sh dog   # 仅 Go2
+bash scripts/start_click_navigation.sh drone # 仅 PX4
+CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh fleet
 ```
 
-单平台页面仍在 8765；双平台统一入口转发到内部 8766、8767。没有图形显示的环境用无 GUI 模式测试，浏览器照常使用。双平台内部端口不可作为自定义统一入口端口；可用 `CLICK_NAV_PORT=8780` 更换统一入口。
+浏览器统一入口默认是 8765。四机内部使用 8766–8769，双机使用 8766–8767。可设置 `CLICK_NAV_PORT=8780` 更换浏览器入口。无窗口模式仍可从浏览器操作。可运行 `grep GL_RENDERER ~/.gz/rendering/ogre2.log` 查看 Gazebo 实际使用的渲染器。
 
 ## 3. 浏览器怎么操作
 
-1. 顶部选择机器狗或 PX4 无人机，等待“设备已就绪”，确认当前位置持续更新。
+1. 在页面顶部选择设备，等待“设备已就绪”。四机路径为 `/dog/`、`/uav1/`、`/uav2/`、`/uav3/`，`/drone/` 兼容 UAV1。
 2. 点击地图，或在输入框指定 `x、y`；无人机还要指定**目标高度 z**。单位是米，坐标系为 `map`。
 3. 点击“预览目标”。预览只检查和规划，不会立即运动。被占据、未知、净空不足或不连通的点会被拒绝。
 4. 检查平面路线、三维航路与高度曲线，再点击“开始导航”。在 Gazebo 中可看到实际运动，可使用“Gazebo 跟随此机器人”。
@@ -93,20 +94,20 @@ CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh
 
 **无人机的“查看地图高度”只改变切片，不改变目标高度。** 普通目标 z 支持 1.2–9.3 m；层间隔为 0.3 m，例如输入查看 3 m 会显示 3.00–3.30 m 层，中心约 3.15 m。map 中 z 向上，不是距屋顶的相对高度。机器狗使用地面通行约束，主要要求 XY 到达。
 
-初次演示可以先试机器狗 `(-1,-6)`，再试无人机 `(0,-4,3)`；目标是否可用还取决于当时的位置和另一个平台的状态。请先预览再开始。
+四机初次演示可先让 Go2 前往 `(-2.6,-6)`，或让 UAV1 前往 `(-4,-4,4)`。目标是否可用取决于当前位姿、传感器和队友航路，请先预览。
 
-下面是本次实际验收页面：目标 `(2,-15,3)` 已到达；查看切片仍为约 6 m，目标高度与查看高度相互独立。
+早期双机版的实测页面显示无人机到达目标 `(2,-15,3)` 时，查看切片仍为约 6 m。
 
 ![无人机浏览器导航到达示例](docs/evidence/browser_drone_overview.jpg)
 
 ## 4. 地图、控制和能力范围
 
-- 正式地图：`config/static_navigation_map.json`，版本 `chemical_plant_v4_static11`。原始 OctoMap 0.15 m，规划网格 0.3 m。
-- 已知自由、占据、未知是不同状态；未知禁止进入。平台体积和跟踪余量会进一步扩大禁行区，因此两个平台的可通行图不完全相同。
-- 机器狗通过 `/control_input` 驱动 Unitree 步态控制器，当前导航速度上限 0.30 m/s、偏航速度上限 0.10 rad/s，采用停转走策略。
-- 无人机由项目规划三维轨迹，PX4 负责 Offboard 设定值跟踪和飞行控制；支持静态障碍的高度绕行。
-- 当前使用**冻结静态地图与 Gazebo 真值反馈**，不包含独立定位 SLAM、在线建图更新或临时/移动障碍避障。不是实机部署版本。
-- 更换世界模型后不能继续沿用旧地图，系统会检查地图和世界 SHA256。不要只手工改哈希绕过验证；应使用相应建图、标定和地图验收流程重新生成数据。完整建图工具链没有包含在这份点击导航提取版中。
+- 默认地图为 `chemical_plant_v4_worldalign_v3_20261116`，由同场 Gazebo 静态碰撞几何生成。使用 0.30 m 三维网格、Go2 地面投影和净空保护层。修改世界后应重新生成、审核并发布地图，入口见 [地图与四机验收](docs/FLEET.md)。
+- Go2 沿路线连续跟踪，原地大角度转弯和停车时检查四足支撑载荷与倾角。默认直行上限 0.30 m/s，偏航上限 0.10 rad/s。
+- PX4 跟踪三维路线。飞行到点或取消后确认 Hold，空中的飞机会继续悬停。
+- 四机默认启用并发航路预约。交叉路线按净空排队；无人机通过冲突航段后逐段释放预约。设备状态超过 1.5 秒未更新时，运行中的 Go2 停车，PX4 进入 Hold。
+- 四机默认用 Go2 激光扫描和各 PX4 的三维点云。遇到障碍先停车或悬停，航路恢复通行后继续，持续受阻时尝试改道。网页的“空地通信”“航路协调”“在线障碍”面板可查看原因。
+- 使用 Gazebo 仿真反馈和冻结地图，面向 SITL。四机选项、诊断和实测脚本见 [地图与四机验收](docs/FLEET.md)。
 
 ## 5. 测试与排查
 
@@ -153,9 +154,9 @@ python3 scripts/audit_click_navigation.py --platform dog \
 | 提示找不到 PX4 / Agent | 执行 `setup_px4.sh`；用 `doctor.py` 检查 `_deps` 和动态库 |
 | Gazebo 无窗口 | 检查 WSLg/DISPLAY；可先设 `CLICK_NAV_GUI=false` 验证服务与仿真 |
 | 已有 simulator / 端口占用 | 先在对应启动终端 Ctrl+C，避免直接关闭窗口留下进程 |
-| 页面不就绪 | 看最新 `test_artifacts/click_navigation/shared_*` 中 world、dog、drone、px4 日志 |
+| 页面不就绪 | 查看启动器输出的 `Run logs` 路径，核对 `world.log`、`gateway.log` 和各设备日志 |
 | 机器狗不走 | 确认已点击开始、控制器为 active、`/odom` 与 `/trot_state` 持续更新 |
-| 无人机不执行 | 检查 Agent、`/fmu/out/vehicle_status_v1`、Offboard 心跳与设定值 |
+| 无人机不执行 | 查看航路协调、空地通信和在线障碍面板，以及对应的 PX4 日志。四机状态话题示例为 `/uav1/fmu/out/vehicle_status_v1` |
 | 修改世界后地图校验失败 | 世界和静态地图必须配套，重新生成并验证地图 |
 | WSL 构建很慢或 clock skew | 优先在 Linux 家目录构建，减少并行度；不要复用另一路径的 install |
 
@@ -175,4 +176,4 @@ _deps/                        本地 PX4 / Agent 运行缓存，Git 忽略
 test_artifacts/               本次运行日志和测试记录，Git 忽略
 ```
 
-版本见 `dependencies.lock.json`，第三方来源和许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。本次独立构建和测试结果见 [docs/VALIDATION.md](docs/VALIDATION.md)。
+版本见 `dependencies.lock.json`，第三方来源和许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。历次独立构建和测试结果见 [docs/VALIDATION.md](docs/VALIDATION.md)。

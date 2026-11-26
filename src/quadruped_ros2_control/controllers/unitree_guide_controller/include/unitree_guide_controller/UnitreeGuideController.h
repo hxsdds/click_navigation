@@ -79,6 +79,7 @@ namespace unitree_guide_controller {
         std::string command_prefix_;
         std::vector<std::string> imu_interface_types_;
         std::vector<std::string> feet_names_;
+        std::vector<std::string> foot_force_interfaces_;
 
         // FR FL RR RL
         std::vector<double> stand_pos_ = {
@@ -115,9 +116,8 @@ namespace unitree_guide_controller {
 
         /**
          * Low-rate introspection topic /trot_state:
-         * [yaw_est, yaw_rate_est, roll, pitch, state_code, rx_input]
-         * Used to compare the controller's own yaw estimate with /odom when
-         * diagnosing turning behaviour.
+         * Yaw, yaw rate, roll, pitch, FSM, rx, wave mode, four phases,
+         * four scheduled contacts, then optional measured foot forces (N).
          */
         rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr debug_publisher_;
         int debug_counter_ = 0;

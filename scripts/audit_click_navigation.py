@@ -31,12 +31,13 @@ def main():
     parser.add_argument('--acceptance',required=True)
     parser.add_argument('--platform',choices=['dog','drone'],required=True)
     parser.add_argument('--output',required=True)
-    parser.add_argument('--known-grid',default='maps/chemical_plant_v4_static11_known_0p3.bin')
+    parser.add_argument('--known-grid', help='Optional grid override. Defaults to the validated map manifest.')
     args=parser.parse_args()
     root=Path(__file__).resolve().parents[1]
     sys.path.insert(0,str(root/'src/uav_dog_nav2/scripts'))
-    from click_nav_core import GridMap
-    grid=GridMap(root/args.known_grid,args.platform)
+    from click_nav_core import GridMap, resolve_navigation_grid
+    grid_file,_=resolve_navigation_grid(root,args.known_grid)
+    grid=GridMap(grid_file,args.platform)
     events=json.loads(Path(args.acceptance).read_text())
     tasks=[e['task'] for e in events if e['test'] in ('goal_finished','cancel_motion')]
     shapes=[(name,t,g) for kind,name,t,g in surfaces(ET.parse(root/'worlds/chemical_plant_v4.world').getroot().find('world'))

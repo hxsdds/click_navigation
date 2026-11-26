@@ -54,6 +54,10 @@ namespace unitree_guide_controller
         {
             conf.names.push_back(imu_name_ + "/" += interface_type);
         }
+        for (const auto& interface_type : foot_force_interfaces_)
+        {
+            conf.names.push_back("foot_force/" + interface_type);
+        }
 
         return conf;
     }
@@ -138,6 +142,10 @@ namespace unitree_guide_controller
                 static_cast<double>(ctrl_component_.wave_generator_->contact_(2)),
                 static_cast<double>(ctrl_component_.wave_generator_->contact_(3))
             };
+            for (const auto& force : ctrl_interfaces_.foot_force_state_interface_)
+            {
+                message.data.push_back(force.get().get_optional().value_or(0.0));
+            }
             debug_publisher_->publish(message);
         }
 
@@ -161,6 +169,8 @@ namespace unitree_guide_controller
             command_prefix_ = auto_declare<std::string>("command_prefix", command_prefix_);
             feet_names_ =
                 auto_declare<std::vector<std::string>>("feet_names", feet_names_);
+            foot_force_interfaces_ =
+                auto_declare<std::vector<std::string>>("foot_force_interfaces", foot_force_interfaces_);
 
             // pose parameters
             down_pos_ = auto_declare<std::vector<double>>("down_pos", down_pos_);
@@ -253,6 +263,10 @@ namespace unitree_guide_controller
             if (interface.get_prefix_name() == imu_name_)
             {
                 ctrl_interfaces_.imu_state_interface_.emplace_back(interface);
+            }
+            else if (interface.get_prefix_name() == "foot_force")
+            {
+                ctrl_interfaces_.foot_force_state_interface_.emplace_back(interface);
             }
             else
             {

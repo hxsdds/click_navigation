@@ -9,6 +9,7 @@
 *.world -text
 *.bin binary
 *.bt binary
+*.npz binary
 *.dae binary
 *.stl binary
 *.STL binary
