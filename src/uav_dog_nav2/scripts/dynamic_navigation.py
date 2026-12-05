@@ -73,7 +73,7 @@ def route_conflicts(points, obstacles, clearance):
 
 
 class ObstacleLayer:
-    def __init__(self, grid, source):
+    def __init__(self, grid, source, *, static_geometry=None):
         self.grid = grid
         self.source = source
         self.last_stamp = 0
@@ -81,6 +81,7 @@ class ObstacleLayer:
         self.frames = 0
         self.cells = {}
         self.truth = None
+        self.static_geometry = static_geometry
 
     def accept_stamp(self, stamp, now):
         if stamp <= self.last_stamp:
@@ -100,13 +101,14 @@ class ObstacleLayer:
     def update_sensor(self, points, position, peers, stamp, now):
         if stamp <= self.last_stamp:
             return
+        self.commit_sensor(self.sensor_cells(points, position, peers), stamp, now)
+
+    def sensor_cells(self, points, position, peers, *, sensor_origin=None):
         dog = self.grid.platform == "dog"
         points = np.asarray(points).reshape(-1, 3)
         points = points[np.isfinite(points).all(axis=1)]
-        if dog:
-            points[:, 2] = .45
         base = [*position[:2], .45] if dog else position
-        distance = np.linalg.norm(points - base, axis=1)
+        distance = np.linalg.norm(points[:, :2] - base[:2], axis=1) if dog else np.linalg.norm(points - base, axis=1)
         use = (distance > (.42 if dog else .70)) & (distance <= MAX_RANGE_M)
         if not dog:
             use &= points[:, 2] > .16
@@ -115,28 +117,39 @@ class ObstacleLayer:
             center = [*peer[:2], .45] if dog else peer
             if dog and peer[2] > 1.1:
                 continue
-            points = points[np.linalg.norm(points - center, axis=1) > .78]
-        indices = np.floor((points - ORIGIN) / CELL).astype(int)
+            coordinates = points[:, :2] if dog else points
+            points = points[np.linalg.norm(coordinates - center[:coordinates.shape[1]], axis=1) > .78]
+        projected = points.copy() if dog else points
+        if dog:
+            projected[:, 2] = .45
+        indices = np.floor((projected - getattr(self.grid, "origin", ORIGIN)) / CELL).astype(int)
         shape = np.array(self.grid.states.shape)
-        indices = np.unique(indices, axis=0)
-        indices = indices[((indices >= 0) & (indices < shape)).all(axis=1)]
+        in_grid = ((indices >= 0) & (indices < shape)).all(axis=1)
+        indices = indices[in_grid]
         states = self.grid.ground_states if dog else self.grid.states
         if dog and states is None:
             states = self.grid.states[:, :, 1]
-        dimensions = states.ndim
-        index = indices[:, :dimensions]
-        use = states[tuple(index.T)] == 1
-        # A one-cell tolerance suppresses frozen walls seen at a slightly
-        # different pose or grazing the edge of a voxel.
+        index = indices[:, :states.ndim]
+        eligible = states[tuple(index.T)] == 1
+        indices, index = indices[eligible], index[eligible]
+        near_wall = np.zeros(len(indices), dtype=bool)
         offsets = NEARBY_CELLS if not dog else (item[:2] for item in NEARBY_CELLS if item[2] == 0)
         upper = np.array(states.shape) - 1
         for offset in offsets:
             neighbours = np.clip(index + offset, 0, upper)
-            use &= states[tuple(neighbours.T)] != 2
-        self.accept_stamp(stamp, now)
+            near_wall |= states[tuple(neighbours.T)] == 2
+        if self.static_geometry is None or sensor_origin is None:
+            use = ~near_wall
+        else:
+            use = np.ones(len(indices), dtype=bool)
+            use[near_wall] = ~self.static_geometry.matches(sensor_origin, points[in_grid][eligible][near_wall])
+        return tuple(map(tuple, np.unique(indices[use], axis=0)))
+
+    def commit_sensor(self, cells, stamp, now):
+        if not self.accept_stamp(stamp, now):
+            return
         self.expire(now)
-        for item in indices[use]:
-            self.cells[tuple(item)] = now
+        self.cells.update(dict.fromkeys(cells, now))
 
     def expire(self, now):
         self.cells = {key: observed for key, observed in self.cells.items() if now - observed < OCCUPANCY_TTL_S}
@@ -151,11 +164,13 @@ class ObstacleLayer:
                     return []
                 point = [*point[:2], .45]
             return [(point, radius)]
-        return [((ORIGIN + (np.asarray(cell) + .5) * CELL).tolist(), CELL_RADIUS_M) for cell in self.cells]
+        return [((getattr(self.grid, "origin", ORIGIN) + (np.asarray(cell) + .5) * CELL).tolist(), CELL_RADIUS_M) for cell in self.cells]
 
     def snapshot(self, now):
         obstacles = self.obstacles(now)
         return {"source": self.source, "fresh": self.fresh(now), "frames": self.frames,
                 "age_s": None if self.last_frame is None else now - self.last_frame,
                 "count": len(obstacles),
+                "static_filter": ("ray_match" if self.static_geometry is not None else "voxel_neighbourhood")
+                if self.source == "sensor" else None,
                 "obstacles": [{"center": center, "radius_m": radius} for center, radius in obstacles[:48]]}

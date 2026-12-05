@@ -90,6 +90,16 @@ def clearance_layer(shapes, xs, ys, zs):
     return result
 
 
+def ground_bounds(shapes, ground_collision='/ground/link/ground_collision', origin=ORIGIN, shape=SHAPE):
+    floor = next((entry for entry in shapes if entry[0] == ground_collision), None)
+    if floor is None:
+        return [origin[0], origin[0] + shape[0] * CELL, origin[1], origin[1] + shape[1] * CELL]
+    _, transform, _, extent = floor
+    x, y = transform[:2, 3]
+    hx, hy = extent[:2]
+    return [x - hx, x + hx, y - hy, y + hy]
+
+
 def report(white, clearance, roi, physical, planning, altitude_valid=True, cell_cover=0.):
     # Known ground footprint gives a fixed ROI, independent of the map state.
     ref = roi & (clearance >= planning-1e-9) if altitude_valid else np.zeros(roi.shape,bool)
@@ -111,14 +121,15 @@ def main():
     p.add_argument('--output-dir',required=True);args=p.parse_args()
     out=Path(args.output_dir);out.mkdir(parents=True,exist_ok=True)
     shapes=shapes_from_world(args.world)
-    xs=ORIGIN[0]+(np.arange(SHAPE[0])+.5)*CELL
-    ys=ORIGIN[1]+(np.arange(SHAPE[1])+.5)*CELL
-    # Whole supported floor footprint is the fixed ROI, with no crop around errors.
-    roi=((xs[:,None]>=-50)&(xs[:,None]<50)&(ys[None,:]>=-40)&(ys[None,:]<40))
     dog=GridMap(args.grid,'dog');drone=GridMap(args.grid,'drone')
-    ground_shapes=[s for s in shapes if s[0]!='/ground/link/ground_collision']
+    origin, shape = drone.origin, drone.shape
+    xs=origin[0]+(np.arange(shape[0])+.5)*CELL
+    ys=origin[1]+(np.arange(shape[1])+.5)*CELL
+    xmin, xmax, ymin, ymax = ground_bounds(shapes, dog.ground_collision, origin, shape)
+    roi=((xs[:,None]>=xmin)&(xs[:,None]<xmax)&(ys[None,:]>=ymin)&(ys[None,:]<ymax))
+    ground_shapes=[s for s in shapes if s[0]!=dog.ground_collision]
     ground_clear=clearance_layer(ground_shapes,xs,ys,np.linspace(.15,.9,16))
-    edge=np.minimum.reduce(np.broadcast_arrays(xs[:,None]+50,50-xs[:,None],ys[None,:]+40,40-ys[None,:]))
+    edge=np.minimum.reduce(np.broadcast_arrays(xs[:,None]-xmin,xmax-xs[:,None],ys[None,:]-ymin,ymax-ys[None,:]))
     ground_clear=np.minimum(ground_clear,edge)
     dogwhite=(dog.ground_states==1)&~dog.blocked[:,:,1]
     result={};masks={}
@@ -126,15 +137,15 @@ def main():
     masks['dog_white']=roi & dogwhite
     masks['dog_reference']=roi & (ground_clear>=.65-1e-9)
     masks['dog_unproven']=roi & dogwhite & (ground_clear<.35+CELL*np.sqrt(2)/2-1e-9)
-    for k in range(4,32):
+    for k in drone.flight_layers:
         z=(k+.5)*CELL
-        # A drone need not be supported by the ground footprint. Its boundary
-        # clearance is measured against the exported 3D grid, not floor edges.
+        # The geometry exporter certifies only the air volume above the floor
+        # footprint. Outside that footprint the grid remains unknown.
         map_edge=np.minimum.reduce(np.broadcast_arrays(
-            xs[:,None]-ORIGIN[0], ORIGIN[0]+SHAPE[0]*CELL-xs[:,None],
-            ys[None,:]-ORIGIN[1], ORIGIN[1]+SHAPE[1]*CELL-ys[None,:],
-            np.full(roi.shape,min(z,SHAPE[2]*CELL-z))))
-        clear=clearance_layer(shapes,xs,ys,[z]);clear=np.minimum(clear,map_edge)
+            xs[:,None]-origin[0], origin[0]+shape[0]*CELL-xs[:,None],
+            ys[None,:]-origin[1], origin[1]+shape[1]*CELL-ys[None,:],
+            np.full(roi.shape,min(z,shape[2]*CELL-z))))
+        clear=clearance_layer(shapes,xs,ys,[z]);clear=np.minimum(np.minimum(clear,map_edge),edge)
         white=(drone.states[:,:,k]==1)&~drone.blocked[:,:,k]
         key=f'drone_k{k:02d}'
         result[key],masks[key+'_danger'],masks[key+'_extra']=report(white,clear,roi,.65,.95,cell_cover=CELL*np.sqrt(3)/2)
@@ -147,7 +158,7 @@ def main():
              'world_sha256':hashlib.sha256(Path(args.world).read_bytes()).hexdigest(),
              'diff_masks_sha256':hashlib.sha256((out/'diff_masks.npz').read_bytes()).hexdigest(),
              'reference_method':'independent signed-distance centres; ground band 5 cm height sampling',
-             'roi_xy_m':[-50,50,-40,40],'roi_definition':'entire ground collision footprint',
+             'roi_xy_m':[xmin,xmax,ymin,ymax],'roi_definition':'entire ground collision footprint',
              'collision_count':len(shapes),'unsupported_collision_shapes':[],
              'thresholds':{'dog_physical':.35,'dog_planning':.65,'drone_physical':.65,'drone_planning':.95},
              'results':result}

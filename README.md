@@ -15,6 +15,8 @@ CLICK_NAV_GUI=false bash scripts/start_click_navigation.sh fleet
 
 等终端提示服务已启动，在 Windows 浏览器打开 [http://localhost:8765](http://localhost:8765)。保持终端运行，在终端按 `Ctrl+C` 结束仿真。首次安装见下面的“从 clone 到运行”。
 
+导入 `.world` 或 `.sdf`、生成点云、切换默认地图和调整机器人出生点，见[地图管理](MAP_MANAGEMENT.md)。
+
 ## 2026-11-26 四机导航更新
 
 - 新增 `fleet` 模式。Go2 与三架 PX4 可在同一厂区中并发导航，依据共享状态和航路预约协调通行。队友状态过期时，Go2 停车，PX4 进入 Hold。

@@ -105,38 +105,67 @@ def paint(grid, origin, cell_sizes, collision):
     grid[tuple(index.T)] = 2
 
 
-def generate(world_path):
+def select_ground(shapes, explicit=None):
+    candidates = []
+    for shape in shapes:
+        name, transform, kind, size, _ = shape
+        if kind == 'box' and np.allclose(transform[:3, :3], np.eye(3)) and abs(transform[2, 3] + size[2]/2) <= EPS:
+            candidates.append(shape)
+    if explicit:
+        match = [shape for shape in candidates if shape[0] == explicit]
+    else:
+        named = [shape for shape in candidates if shape[0].split('/')[1].lower() in ('ground', 'floor', 'ground_plane')]
+        match = named or candidates
+    if len(match) != 1:
+        raise ValueError('expected one unambiguous horizontal rectangular ground at z=0; specify --ground-collision')
+    return match[0]
+
+
+def layout(shapes, floor, variable):
+    if not variable:
+        return ORIGIN, SHAPE
+    lower = np.min([s[1][:3, 3] - s[4] for s in shapes], axis=0)
+    upper = np.max([s[1][:3, 3] + s[4] for s in shapes], axis=0)
+    origin = np.array([*(np.floor((lower[:2] - .60) / CELL) * CELL), 0.])
+    ceiling = max(10.8, upper[2] + 1.5)
+    shape = tuple(int(v) for v in np.ceil((np.array([*(upper[:2] + .60), ceiling]) - origin) / CELL - EPS))
+    if np.prod(shape, dtype=object) > 16_000_000:
+        raise ValueError(f'grid {shape} exceeds the 16 million cell budget at {CELL} m')
+    return origin.round(9), shape
+
+
+def generate(world_path, *, variable=False, ground_collision=None, details=None):
     root = ET.parse(world_path).getroot()
     world = root.find('world')
     if world is None:
         raise ValueError('world not found')
     shapes = collision_elements(world)
-    floor = [s for s in shapes if s[0] == '/ground/link/ground_collision']
-    if len(floor) != 1 or floor[0][2] != 'box':
-        raise ValueError('expected one rectangular ground support')
-    _, transform, _, size, _ = floor[0]
-    if not np.allclose(transform[:3, :3], np.eye(3)) or abs(transform[2, 3] + size[2]/2) > EPS:
-        raise ValueError('ground support must be horizontal with top at z=0')
+    floor = select_ground(shapes, ground_collision)
+    _, transform, _, size, _ = floor
+    origin, shape = layout(shapes, floor, variable)
     xlo, ylo = transform[:2, 3] - size[:2]/2
     xhi, yhi = transform[:2, 3] + size[:2]/2
-    x0 = ORIGIN[0] + np.arange(SHAPE[0])*CELL
-    y0 = ORIGIN[1] + np.arange(SHAPE[1])*CELL
+    x0 = origin[0] + np.arange(shape[0])*CELL
+    y0 = origin[1] + np.arange(shape[1])*CELL
+    if details is not None:
+        details.update(origin=origin.tolist(), shape=list(shape), ground_collision=floor[0],
+                       grid_contract=2 if variable else 1)
     # A full XY cell must lie over the supported ground footprint.
     support = ((x0[:, None] >= xlo-EPS) & (x0[:, None]+CELL <= xhi+EPS) &
                (y0[None, :] >= ylo-EPS) & (y0[None, :]+CELL <= yhi+EPS))
-    grid = np.broadcast_to(support[:, :, None], SHAPE).astype(np.uint8).copy()
+    grid = np.broadcast_to(support[:, :, None], shape).astype(np.uint8).copy()
     ground = support[:, :, None].astype(np.uint8)
     # A raised surface below the ordinary obstacle band may be a step.  Its
     # traversability is not established by the flat-ground body model, so
     # conservatively keep its footprint unknown instead of inventing flat ground.
     low_surface = np.zeros(ground.shape, dtype=np.uint8)
     for shape in shapes:
-        if shape[0] == floor[0][0]:
+        if shape[0] == floor[0]:
             continue
-        paint(grid, ORIGIN, np.array([CELL]*3), shape)
-        paint(ground, np.array([ORIGIN[0], ORIGIN[1], GROUND_BAND[0]]),
+        paint(grid, origin, np.array([CELL]*3), shape)
+        paint(ground, np.array([origin[0], origin[1], GROUND_BAND[0]]),
               np.array([CELL, CELL, GROUND_BAND[1]-GROUND_BAND[0]]), shape)
-        paint(low_surface, np.array([ORIGIN[0], ORIGIN[1], 0.]),
+        paint(low_surface, np.array([origin[0], origin[1], 0.]),
               np.array([CELL, CELL, GROUND_BAND[0]]), shape)
     ground[(ground == 1) & (low_surface == 2)] = 0
     return grid, ground[:, :, 0], shapes, [xlo, xhi, ylo, yhi]
@@ -146,19 +175,23 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--world', required=True)
     parser.add_argument('--output-stem', required=True)
+    parser.add_argument('--variable-grid', action='store_true')
+    parser.add_argument('--ground-collision')
     args = parser.parse_args()
     world = Path(args.world); stem = Path(args.output_stem)
     paths = [Path(str(stem)+'_known_0p3.bin'), Path(str(stem)+'_ground_0p3.bin'),
              Path(str(stem)+'_metadata.json')]
     if any(p.exists() for p in paths):
         raise FileExistsError('refusing to overwrite existing candidate files')
-    grid, ground, shapes, roi = generate(world)
+    geometry = {}
+    grid, ground, shapes, roi = generate(world, variable=args.variable_grid,
+                                         ground_collision=args.ground_collision, details=geometry)
     paths[0].write_bytes(grid.tobytes()); paths[1].write_bytes(ground.tobytes())
     info = {'map_source':'gazebo_collision', 'world':str(world),
             'world_sha256':hashlib.sha256(world.read_bytes()).hexdigest(),
             'generator':'scripts/build_world_navigation_grid.py',
             'generator_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            'origin':ORIGIN.tolist(),'cell_m':CELL,'shape':list(SHAPE),
+            'cell_m':CELL,**geometry,
             'ground_band_m':list(GROUND_BAND),'ground_support_roi_xy':roi,
             'ground_support_policy':'non-floor collision above z=0 and below 0.15 m is unknown terrain unless occupied in the ground band',
             'static_collision_count':len(shapes),

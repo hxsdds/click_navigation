@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("--known-grid", default=None,help='explicit test map; default validates config/static_navigation_map.json')
+    parser.add_argument("--map-manifest", type=Path)
     parser.add_argument("--origin-x", type=float, default=-4.)
     parser.add_argument("--origin-y", type=float, default=-6.)
     parser.add_argument("--origin-z", type=float, default=-.013)
@@ -40,6 +41,7 @@ def main():
     parser.add_argument("--fleet-state", action="store_true")
     parser.add_argument("--reservations", type=Path)
     parser.add_argument("--dynamic-source", choices=("off", "sensor", "truth"), default="off")
+    parser.add_argument("--static-echo-filter", choices=("auto", "legacy"), default="auto")
     parser.add_argument("--dog-speed", type=float, default=.30)
     parser.add_argument("--dog-yaw-speed", type=float, default=.10)
     parser.add_argument("--drone-speed", type=float, default=.6)
@@ -76,9 +78,10 @@ def main():
     from fleet_state import PeerState, STATE_PERIOD_S, obstacle_summary, state_topic, trajectory_preview
     from fleet_coordination import (GUARD_HOLD_LIMIT_S, QUEUE_LIMIT_S, TRACKING_LIMIT_M, FlightReservation,
                                     ReservationBusy, Reservations, body_radius, timed_gap)
-    from dynamic_navigation import (MAX_WAIT_S, REPLAN_AFTER_S, REPLAN_BUDGET_S, RESUME_CLEAR_S,
+    from dynamic_navigation import (MAX_WAIT_S, REPLAN_AFTER_S, REPLAN_BUDGET_S, RESUME_CLEAR_S, SENSOR_TIMEOUT_S,
                                     ObstacleLayer, corridor, latest_pose_at, route_conflicts,
                                     scan_points, sensor_points_in_map)
+    from navigation_workers import LatestFrame, Timing
     import numpy as np
     import rclpy
     from rclpy.node import Node
@@ -99,9 +102,17 @@ def main():
     control_id = px4_namespace.replace("/", "_") if args.platform == "drone" and px4_namespace else args.platform
     lockfile = open(f"/tmp/uav_dog_click_nav_{os.environ.get('ROS_DOMAIN_ID','0')}_{control_id}.lock", "w")
     fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    grid_file,map_metadata=resolve_navigation_grid(root,args.known_grid)
+    grid_file,map_metadata=resolve_navigation_grid(root,args.known_grid,manifest_path=args.map_manifest)
     grid = GridMap(grid_file, args.platform)
     grid.map_source=(map_metadata or {}).get('map_source', 'sensor_octomap' if not args.known_grid else 'unverified_override')
+    static_geometry = None
+    if args.dynamic_source == "sensor" and args.static_echo_filter == "auto" and grid.map_source == "gazebo_collision":
+        from static_sensor_geometry import StaticSensorGeometry
+
+        world = map_metadata["world"]
+        # Use the same world already verified by resolve_navigation_grid().
+        # The initial tolerance is smaller than a single navigation voxel.
+        static_geometry = StaticSensorGeometry(root / (world["file"] if isinstance(world, dict) else world), .05)
     from rclpy.signals import SignalHandlerOptions
     rclpy.init(args=ros_args, signal_handler_options=SignalHandlerOptions.NO)
     def interrupt(signum, frame):
@@ -113,6 +124,7 @@ def main():
         def __init__(self):
             super().__init__("click_navigation_"+robot_id)
             self.lock = threading.RLock()
+            self.timing = Timing()
             self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             self.future = None
             self.cancel_event = threading.Event()
@@ -145,7 +157,8 @@ def main():
             self.fleet_seq = 0
             self.fleet_sample = None
             self.fleet_stop = threading.Event()
-            self.dynamic = ObstacleLayer(grid, args.dynamic_source) if args.dynamic_source != "off" else None
+            self.dynamic = (ObstacleLayer(grid, args.dynamic_source, static_geometry=static_geometry)
+                            if args.dynamic_source != "off" else None)
             self.sensor_poses = collections.deque(maxlen=40)
             self.wait_started = self.clear_started = None
             self.replan_future = self.replan_cancel = None
@@ -190,8 +203,8 @@ def main():
             self.pub_map = self.create_publisher(OccupancyGrid, prefix+"/click_navigation/map", latched)
             view = grid.view(.5 if args.platform=="dog" else 6.)
             map_msg = OccupancyGrid();map_msg.header.frame_id="map"
-            map_msg.info.resolution=.3;map_msg.info.width=view["width"];map_msg.info.height=view["height"]
-            map_msg.info.origin.position.x=-52.;map_msg.info.origin.position.y=-40.
+            map_msg.info.resolution=grid.cell;map_msg.info.width=view["width"];map_msg.info.height=view["height"]
+            map_msg.info.origin.position.x=float(grid.origin[0]);map_msg.info.origin.position.y=float(grid.origin[1])
             map_msg.info.origin.orientation.w=1.
             map_msg.data=[-1 if v==0 else 100 if v==2 else 0 for v in view["states"]]
             self.pub_map.publish(map_msg)
@@ -238,6 +251,9 @@ def main():
                                          callback_group=perception_callbacks)
             elif args.dynamic_source == "sensor":
                 from sensor_msgs.msg import LaserScan, PointCloud2
+                self.sensor_inbox = LatestFrame()
+                self.sensor_thread = threading.Thread(target=self.process_sensor_frames, daemon=True)
+                self.sensor_thread.start()
                 if args.platform == "dog":
                     self.create_subscription(LaserScan, "/scan", self.dynamic_scan, other_qos,
                                              callback_group=perception_callbacks)
@@ -348,30 +364,57 @@ def main():
         def dynamic_scan(self, msg):
             if not msg.header.frame_id.endswith(("lidar", "slam_lidar")) or not msg.ranges:
                 return
-            self.observe_dynamic(scan_points(msg), self.header_stamp(msg), [0.28945, 0., .12])
+            self.queue_sensor(msg)
 
         def dynamic_cloud(self, msg):
-            from sensor_msgs_py import point_cloud2
-
             if not msg.header.frame_id.endswith("avoidance_lidar") or not msg.width or not msg.height:
                 return
-            try:
-                points = point_cloud2.read_points_numpy(msg, field_names=["x", "y", "z"], skip_nans=True)
-            except (ValueError, AssertionError, KeyError):
-                return
-            self.observe_dynamic(points, self.header_stamp(msg), [0., 0., .38])
+            self.queue_sensor(msg)
 
-        def observe_dynamic(self, points, stamp, offset):
-            with self.lock:
-                if not self.perception_stamp_valid(stamp):
-                    return
-                transform = latest_pose_at(self.sensor_poses, stamp)
-                if transform is None:
-                    return
+        def queue_sensor(self, msg):
+            result = self.sensor_inbox.put((self.header_stamp(msg), time.monotonic(), msg))
+            if result:
+                self.timing.count(result)
+
+        def process_sensor_frames(self):
+            if args.platform == "drone":
+                from sensor_msgs_py import point_cloud2
+            while (frame := self.sensor_inbox.take()) is not None:
+                stamp, received, msg = frame
+                with self.timing.measure_lock(self.lock, "sensor_snapshot"):
+                    if not self.perception_stamp_valid(stamp):
+                        self.timing.count("sensor_stale")
+                        continue
+                    transform = latest_pose_at(self.sensor_poses, stamp)
+                    if transform is None:
+                        self.timing.count("sensor_unmatched_pose")
+                        continue
+                    peers = tuple(self.peer_geometry(time.monotonic()).values())
                 position, quaternion = transform
-                mapped = sensor_points_in_map(points, position, quaternion, offset)
-                now = time.monotonic()
-                self.dynamic.update_sensor(mapped, position, self.peer_geometry(now).values(), stamp, now)
+                started = time.monotonic()
+                try:
+                    if args.platform == "dog":
+                        points, offset = scan_points(msg), [0.28945, 0., .12]
+                    else:
+                        points = point_cloud2.read_points_numpy(msg, field_names=["x", "y", "z"], skip_nans=True)
+                        offset = [0., 0., .38]
+                    if static_geometry is None:
+                        mapped = sensor_points_in_map(points, position, quaternion, offset)
+                        cells = self.dynamic.sensor_cells(mapped, position, peers)
+                    else:
+                        mapped = sensor_points_in_map(np.vstack(([0., 0., 0.], points)), position, quaternion, offset)
+                        cells = self.dynamic.sensor_cells(mapped[1:], position, peers, sensor_origin=mapped[0])
+                except (ValueError, AssertionError, KeyError, TypeError):
+                    self.timing.count("sensor_invalid")
+                    continue
+                self.timing.observe("sensor_processing", time.monotonic() - started)
+                with self.timing.measure_lock(self.lock, "sensor_commit"):
+                    now = time.monotonic()
+                    if now - received >= SENSOR_TIMEOUT_S or not self.perception_stamp_valid(stamp):
+                        self.timing.count("sensor_stale")
+                        continue
+                    self.dynamic.commit_sensor(cells, stamp, received)
+                    self.timing.observe("sensor_commit_age", now - received)
 
         def other_robot(self, peer_id, msg):
             p=msg.pose.pose.position
@@ -513,6 +556,7 @@ def main():
                         "map_id":grid.map_id,"known_grid_id":grid.known_grid_id,"map_source":grid.map_source,"frame":"map",
                         "ground_projection_id":grid.ground_projection_id,"static_map_only":self.dynamic is None,
                         "map_metadata":map_metadata,
+                        "map_name":(map_metadata or {}).get("version"),
                         "ready":not bool(reason),"ready_reason":reason,
                         "pose":copy.deepcopy(self.pose),"fsm":self.fsm,"tilt_rad":self.tilt,
                         "other_pose":copy.deepcopy(peer_positions.get(next(iter(peer_topics), None))),
@@ -534,7 +578,7 @@ def main():
                 if reason: raise ValueError(reason)
                 if data.get("frame","map")!="map": raise ValueError("only map frame is accepted; transform coordinates before submitting")
                 if data.get("map_id")!=grid.map_id: raise ValueError("map version mismatch; reload the map")
-                target = target_coordinates(data,args.platform)
+                target = target_coordinates(data,args.platform,grid.height_limits)
                 grid.check(target,"goal")
                 start = list(self.pose[:3])
                 peer_positions = self.peer_geometry(time.monotonic())
@@ -554,7 +598,7 @@ def main():
                     "created":time.time(),"auto_execute":bool(data.get("execute",False)),
                     "takeoff":takeoff,"error_m":None,"peak_tilt_rad":0.,
                     "takeoff_xy":start[:2] if takeoff else None,
-                    "static_map_only":self.dynamic is None,"height_limits_m":[1.2,9.3] if args.platform=='drone' else None}
+                    "static_map_only":self.dynamic is None,"height_limits_m":grid.height_limits if args.platform=='drone' else None}
                 if self.dynamic:
                     self.task.update(dynamic_phase="clear", dynamic_events=[], replan_count=0)
                 self.task["nav_settings"]={"dog_vx_max":args.dog_speed,"dog_yaw_max":args.dog_yaw_speed,
@@ -1344,7 +1388,7 @@ def main():
     map_cache={}
     occupied=np.argwhere(grid.states==2)
     stride=max(1,math.ceil(len(occupied)/25000))
-    scene_bytes=json.dumps({'cell':.3,'origin':[-52,-40,0],'map_id':grid.map_id,'known_grid_id':grid.known_grid_id,'map_source':grid.map_source,
+    scene_bytes=json.dumps({'cell':grid.cell,'origin':grid.origin.tolist(),'shape':grid.shape,'map_id':grid.map_id,'known_grid_id':grid.known_grid_id,'map_source':grid.map_source,
                            'display_stride':stride,'occupied_voxels':occupied[::stride].tolist()}).encode()
     html=(Path(__file__).resolve().parent/"click_navigation.html").read_bytes()
 
@@ -1372,6 +1416,7 @@ def main():
                 except ValueError as exc:self.reply(400,{'error':str(exc)})
             elif path.path=="/api/scene": self.reply(200,scene_bytes)
             elif path.path=="/api/status": self.reply(200,node.snapshot())
+            elif path.path=="/api/diagnostics": self.reply(200,node.timing.snapshot())
             else: self.reply(404,{"error":"not found"})
 
         def do_POST(self):
@@ -1413,6 +1458,9 @@ def main():
         until=time.monotonic()+(16 if args.platform=="dog" else 4)
         while node.busy() and rclpy.ok() and time.monotonic()<until:
             executor.spin_once(timeout_sec=.05)
+        if args.dynamic_source == "sensor":
+            node.sensor_inbox.close()
+            node.sensor_thread.join()
         node.heartbeat_stop.set()
         node.fleet_stop.set()
         if args.fleet_state: node.fleet_thread.join(timeout=1)

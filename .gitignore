@@ -11,3 +11,5 @@ __pycache__/
 .DS_Store
 Thumbs.db
 /*.log
+/maps/imported/
+/config/previous_navigation_map.json

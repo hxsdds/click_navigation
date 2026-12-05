@@ -2,12 +2,8 @@
 # Start one shared Gazebo world, with fleet corridor reservations when enabled.
 set -eo pipefail
 project_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-deps_dir="${PX4_DEPS_DIR:-$project_dir/_deps}"
-runtime="$deps_dir/px4_runtime_v1.17.0"
 mode="${1:-both}"
 gateway_args=(--port "${CLICK_NAV_PORT:-8765}")
-fleet_x=(-4 -7 -1)
-fleet_y=-4
 dynamic_source=off
 external_sensors=false
 coordination_args=()
@@ -35,11 +31,8 @@ if pgrep -x px4 >/dev/null || pgrep -f '^gz sim ' >/dev/null; then
     echo 'A simulator is already running; stop it before starting the shared demo.' >&2; exit 2
 fi
 set +u
-if [[ ! -f "$project_dir/install/local_setup.bash" ]]; then
-    echo 'Build this checkout first: bash scripts/build.sh' >&2
-    exit 2
-fi
-source "$project_dir/scripts/env.sh"
+source "$project_dir/scripts/navigation_runtime_env.sh"
+runtime="$deps_dir/px4_runtime_v1.17.0"
 python3 "$project_dir/scripts/doctor.py"
 source "$project_dir/scripts/configure_gazebo_gpu.sh"
 configure_gazebo_gpu
@@ -49,23 +42,6 @@ export GZ_SIM_SYSTEM_PLUGIN_PATH="${GZ_SIM_SYSTEM_PLUGIN_PATH:-}:$runtime/plugin
 cd "$project_dir"
 python3 scripts/click_navigation_gateway.py --check-ports "${gateway_args[@]}"
 if [[ "$mode" == fleet ]]; then
-    python3 - "$project_dir" "${CLICK_NAV_KNOWN_GRID:-}" "$fleet_y" "${fleet_x[@]}" <<'PY'
-import sys
-from pathlib import Path
-
-sys.path[:0] = ["src/uav_dog_nav2/scripts", "scripts"]
-from click_nav_core import GridMap, resolve_navigation_grid
-
-grid_file, _ = resolve_navigation_grid(Path(sys.argv[1]), sys.argv[2] or None)
-grid = GridMap(grid_file, "drone")
-y = float(sys.argv[3])
-for index, x in enumerate(map(float, sys.argv[4:]), start=1):
-    try:
-        grid.check_takeoff((x, y))
-        grid.check([x, y, 2.7], "takeoff top")
-    except ValueError as exc:
-        raise SystemExit(f"uav{index} takeoff site ({x:g},{y:g}): {exc}")
-PY
     mkdir -p test_artifacts/click_navigation
     run_dir="$(mktemp -d "test_artifacts/click_navigation/fleet_$(date +%Y%m%d_%H%M%S)_XXXXXX")"
     if [[ "$fleet_mode" == concurrent ]]; then
@@ -73,13 +49,11 @@ PY
         coordination_args=(--reservations "$reservation_dir/ledger.json")
     fi
 else
-    python3 scripts/prepare_px4_truth_model.py "$runtime/models/x500/model.sdf"
     run_dir="test_artifacts/click_navigation/shared_$(date +%Y%m%d_%H%M%S)"
     mkdir -p "$run_dir"
 fi
 echo "Run logs: $project_dir/$run_dir"
-runtime_world="$project_dir/$run_dir/chemical_plant_v4.world"
-python3 scripts/prepare_click_world.py worlds/chemical_plant_v4.world "$runtime_world"
+prepare_navigation_world
 pids=();nav_pids=();px4_pids=()
 cleanup() {
     trap - EXIT INT TERM
@@ -124,11 +98,11 @@ cleanup() {
     done < <(ps -eo pid=,args=)
 }
 trap cleanup EXIT INT TERM
-setsid ros2 launch uav_dog_sim chemical_plant.launch.py world_file:="$runtime_world" server_config:="$project_dir/config/gz_click_shared.config" gui:="${CLICK_NAV_GUI:-true}" rviz:=false keyboard:=false external_sensors:="$external_sensors" camera_sensors:=false > "$run_dir/world.log" 2>&1 &
+setsid ros2 launch uav_dog_sim chemical_plant.launch.py world_file:="$runtime_world" server_config:="$project_dir/config/gz_click_shared.config" gui:="${CLICK_NAV_GUI:-true}" rviz:=false keyboard:=false external_sensors:="$external_sensors" camera_sensors:=false world:="$world_name" start_x:="${dog_x}" start_y:="${dog_y}" start_yaw:="${CLICK_NAV_DOG_START_YAW:-${dog_yaw}}" > "$run_dir/world.log" 2>&1 &
 pids+=("$!")
 world_ready=false
 for attempt in {1..60}; do
-    if gz service -l | grep -q '/world/chemical_plant_v4/scene/info'; then world_ready=true; break; fi
+    if gz service -l | grep -Fxq "/world/$world_name/scene/info"; then world_ready=true; break; fi
     sleep 1
 done
 if [[ "$world_ready" != true ]]; then echo 'Gazebo did not start' >&2; exit 2; fi
@@ -152,12 +126,13 @@ start_navigation() {
     if [[ "${CLICK_NAV_GUI:-true}" == true ]]; then extra+=(--auto-follow); fi
     if [[ "$platform" == drone ]]; then extra+=(--require-ground-truth); fi
     if [[ "$mode" == fleet ]]; then
-        extra+=(--fleet-state --dynamic-source "$dynamic_source" --log-dir "$project_dir/$run_dir/tasks/$robot" "${coordination_args[@]}")
+        extra+=(--fleet-state --dynamic-source "$dynamic_source" --static-echo-filter "${CLICK_NAV_STATIC_ECHO_FILTER:-auto}"
+                --log-dir "$project_dir/$run_dir/tasks/$robot" "${coordination_args[@]}")
     fi
     if [[ -n "${CLICK_NAV_KNOWN_GRID:-}" ]]; then extra+=(--known-grid "$CLICK_NAV_KNOWN_GRID"); fi
     # Vector operations for each robot are small. Avoid having four BLAS
     # worker pools compete with the Gazebo and PX4 control loops.
-    setsid env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 -u src/uav_dog_nav2/scripts/click_navigation.py --root "$project_dir" --platform "$platform" --shared-world --port "$port" "${extra[@]}" --ros-args -p use_sim_time:=true > "$run_dir/$robot.log" 2>&1 &
+    setsid env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 -u src/uav_dog_nav2/scripts/click_navigation.py --root "$project_dir" --map-manifest "$map_pin" --platform "$platform" --shared-world --port "$port" "${extra[@]}" --ros-args -p use_sim_time:=true > "$run_dir/$robot.log" 2>&1 &
     nav_pids+=("$!")
 }
 
@@ -185,15 +160,15 @@ if [[ "$mode" == fleet ]]; then
         fi
         python3 scripts/prepare_px4_truth_model.py "$runtime/models/x500/model.sdf" \
             --output "$sdf" --model-name "$model" --odom-topic "$topic" "${lidar_args[@]}"
-        reply="$(gz service -s /world/chemical_plant_v4/create --reqtype gz.msgs.EntityFactory \
+        reply="$(gz service -s "/world/$world_name/create" --reqtype gz.msgs.EntityFactory \
             --reptype gz.msgs.Boolean --timeout 10000 \
-            --req "sdf_filename: \"$sdf\", name: \"$model\", allow_renaming: false, pose: {position: {x: ${fleet_x[index]}, y: $fleet_y, z: 0.2}, orientation: {w: 1}}")"
+            --req "sdf_filename: \"$sdf\", name: \"$model\", allow_renaming: false, pose: {position: {x: ${fleet_x[index]}, y: ${fleet_y[index]}, z: 0.2}, orientation: {w: 1}}")"
         if [[ "$reply" != *"data: true"* ]]; then echo "Failed to spawn $model: $reply" >&2; exit 2; fi
         rootfs="$fleet_rootfs/$robot"
         mkdir -p "$rootfs"
         cp -a "$runtime/rootfs/etc" "$rootfs/"
         setsid env PX4_PARAM_CBRK_SUPPLY_CHK=894281 PX4_GZ_STANDALONE=1 PX4_SYS_AUTOSTART=4001 \
-            PX4_SIM_MODEL=gz_x500 PX4_GZ_WORLD=chemical_plant_v4 PX4_GZ_MODEL_NAME="$model" \
+            PX4_SIM_MODEL=gz_x500 PX4_GZ_WORLD="$world_name" PX4_GZ_MODEL_NAME="$model" \
             PX4_UXRCE_DDS_PORT=8888 PX4_UXRCE_DDS_NS="$robot" \
             bash -c 'cd "$1"; shift; exec "$@"' bash "$rootfs" "$runtime/bin/px4" -d -i "$index" \
             > "$run_dir/$robot.px4.log" 2>&1 &
@@ -214,16 +189,17 @@ if [[ "$mode" == fleet ]]; then
         done
         start_navigation "$robot" drone "$((8767 + index))" --robot-id "$robot" \
             --px4-namespace "$robot" --px4-system-id "$system_id" --model-name "x500_$index" \
-            --origin-x "${fleet_x[index]}" --origin-y "$fleet_y" "${peers[@]}"
+            --origin-x "${fleet_x[index]}" --origin-y "${fleet_y[index]}" "${peers[@]}"
     done
 else
     setsid python3 scripts/sitl_gcs_heartbeat.py --duration 86400 > "$run_dir/gcs.log" 2>&1 &
     pids+=("$!")
-    setsid env PX4_PARAM_CBRK_SUPPLY_CHK=894281 PX4_GZ_MODEL_POSE='-4,-4,0.2,0,0,0' bash scripts/run_px4_in_plant.sh > "$run_dir/px4.log" 2>&1 &
+    spawn_standalone_click_px4
+    setsid env PX4_PARAM_CBRK_SUPPLY_CHK=894281 PX4_GZ_WORLD="$world_name" PX4_GZ_MODEL_NAME=x500_0 bash scripts/run_px4_in_plant.sh > "$run_dir/px4.log" 2>&1 &
     pids+=("$!")
     bridge_topics+=('/px4/ground_truth/odometry@nav_msgs/msg/Odometry[gz.msgs.Odometry')
     start_navigation dog dog 8766
-    start_navigation drone drone 8767 --origin-y -4
+    start_navigation drone drone 8767 --origin-x "${fleet_x[0]}" --origin-y "${fleet_y[0]}"
 fi
 setsid ros2 run ros_gz_bridge parameter_bridge "${bridge_topics[@]}" > "$run_dir/bridge.log" 2>&1 &
 pids+=("$!")

@@ -16,7 +16,20 @@ SHAPE = (346, 266, 36)
 TERMINAL = {"succeeded", "cancelled", "failed", "rejected"}
 
 
-def resolve_navigation_grid(root, override=None):
+def grid_geometry(metadata):
+    origin = tuple(metadata['origin'])
+    shape = tuple(metadata['shape'])
+    if (metadata['cell_m'] != CELL or len(origin) != 3 or origin[2] != 0.
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in origin)
+            or len(shape) != 3 or not all(type(v) is int and v > 0 for v in shape)
+            or shape[2] < 15 or math.prod(shape) > 16_000_000):
+        raise ValueError('invalid grid geometry or more than 16 million cells')
+    if metadata.get('grid_contract') != 2 and (origin != tuple(ORIGIN) or shape != SHAPE):
+        raise ValueError('variable grid geometry requires grid_contract=2')
+    return origin, shape
+
+
+def resolve_navigation_grid(root, override=None, *, manifest_path=None):
     root=Path(root)
     if override:
         path=root/override
@@ -33,22 +46,21 @@ def resolve_navigation_grid(root, override=None):
             guard=Path(str(path)[:-len(suffix)]+'_safety_guard.npz')
             if hashlib.sha256(guard.read_bytes()).hexdigest()!=metadata['safety_guard_sha256']:
                 raise ValueError('candidate safety guard changed since validation')
-        if metadata['cell_m']!=CELL or tuple(metadata['shape'])!=SHAPE or metadata['origin']!=ORIGIN.tolist():
-            raise ValueError('candidate metadata does not match navigation grid contract')
+        grid_geometry(metadata)
         return path,metadata
-    metadata=json.loads((root/'config/static_navigation_map.json').read_text())
+    metadata=json.loads((root/(manifest_path or 'config/static_navigation_map.json')).read_text(encoding='utf-8'))
     for field in ('known_grid','ground_grid','world'):
         path=root/metadata[field]['file']
         if hashlib.sha256(path.read_bytes()).hexdigest()!=metadata[field]['sha256']:
             raise ValueError(f'{field} changed since map validation; rebuild and validate the map')
-    if metadata['cell_m']!=CELL or tuple(metadata['shape'])!=SHAPE or metadata['origin']!=ORIGIN.tolist():
-        raise ValueError('map metadata does not match navigation grid contract')
+    grid_geometry(metadata)
     if metadata.get('map_source')=='gazebo_collision':
         candidate_path,candidate=resolve_navigation_grid(root,metadata['known_grid']['file'])
         if candidate is None or candidate.get('map_source')!='gazebo_collision' or not candidate.get('safety_guard_sha256'):
             raise ValueError('geometry map requires its validated safety guard and metadata')
         sidecar=Path(str(candidate_path)[:-len('_known_0p3.bin')]+'_metadata.json')
-        if (candidate['world_sha256']!=metadata['world']['sha256'] or
+        if (grid_geometry(candidate) != grid_geometry(metadata) or
+                candidate['world_sha256']!=metadata['world']['sha256'] or
                 candidate['ground_sha256']!=metadata['ground_grid']['sha256'] or
                 candidate['safety_guard_sha256']!=metadata.get('safety_guard_sha256') or
                 hashlib.sha256(sidecar.read_bytes()).hexdigest()!=metadata.get('source_metadata_sha256')):
@@ -81,11 +93,11 @@ def advance_setpoint(point,target,actual,dt,speed=.6,max_lead=.6,vertical_speed=
     return list(candidate) if np.linalg.norm(candidate-np.asarray(actual))<=max_lead else list(point)
 
 
-def target_coordinates(data, platform):
+def target_coordinates(data, platform, height_limits=(1.2, 9.3)):
     target=[float(data['x']),float(data['y']),.5 if platform=='dog' else float(data.get('z',6.))]
     if not all(math.isfinite(v) for v in target):raise ValueError('invalid coordinate')
-    if platform=='drone' and not 1.2<=target[2]<=9.3:
-        raise ValueError('goal: flight height must be between 1.2 and 9.3 m; landing is not a navigation goal')
+    if platform=='drone' and not height_limits[0]<=target[2]<=height_limits[1]:
+        raise ValueError(f'goal: flight height must be between {height_limits[0]:g} and {height_limits[1]:g} m; landing is not a navigation goal')
     return target
 
 
@@ -141,43 +153,60 @@ class FlightTrajectory:
         return list(self.point)
 
 class GridMap:
+    origin = ORIGIN
+    shape = SHAPE
+    cell = CELL
+
+    @property
+    def flight_layers(self):
+        return range(4, self.shape[2] - 4)
+
+    @property
+    def height_limits(self):
+        return (1.2, round((self.shape[2] - 5) * self.cell, 3))
+
     def __init__(self, filename, platform):
+        suffix = '_known_0p3.bin'
+        sidecar = Path(str(filename)[:-len(suffix)] + '_metadata.json') if str(filename).endswith(suffix) else None
+        metadata = json.loads(sidecar.read_text(encoding='utf-8')) if sidecar and sidecar.exists() else None
+        if metadata and all(k in metadata for k in ('origin','shape','cell_m')):
+            origin, self.shape = grid_geometry(metadata)
+            self.origin = np.asarray(origin)
+        self.ground_collision = (metadata or {}).get('ground_collision', '/ground/link/ground_collision')
         raw = Path(filename).read_bytes()
-        if len(raw) != math.prod(SHAPE):
+        if len(raw) != math.prod(self.shape):
             raise ValueError("map size does not match 0.3 m map contract")
-        self.states = np.frombuffer(raw,dtype=np.uint8).reshape(SHAPE)
+        self.states = np.frombuffer(raw,dtype=np.uint8).reshape(self.shape)
         if not np.isin(self.states,[0,1,2]).all():
             raise ValueError("invalid map state")
         self.map_id = hashlib.sha256(raw).hexdigest()
         self.known_grid_id = self.map_id
         self.platform = platform
         self.radius = .65 if platform == "dog" else .95
-        self.blocked = inflate(self.states != 1,self.radius,CELL,
+        self.blocked = inflate(self.states != 1,self.radius,self.cell,
                                vertical_radius=.3 if platform == "dog" else None)
         self.physical = inflate(self.states != 1,.35 if platform == "dog" else .65,
-                                CELL,vertical_radius=.3 if platform == "dog" else None)
+                                self.cell,vertical_radius=.3 if platform == "dog" else None)
         if platform=='drone':
             # Route centres remain in [1.35,9.45] m; ordinary exact goals
             # use [1.2,9.3] m. No route may skim the ground or map ceiling.
-            self.blocked[:,:,:4]=True;self.blocked[:,:,32:]=True
+            self.blocked[:, :, :self.flight_layers.start] = True
+            self.blocked[:, :, self.flight_layers.stop:] = True
         self.ground_states=None
         self.ground_projection_id=None
         self.safety_guard=None
         ground_file=Path(str(filename).replace('_known_0p3.bin','_ground_0p3.bin'))
         if ground_file!=Path(filename) and ground_file.exists():
             ground=np.frombuffer(ground_file.read_bytes(),dtype=np.uint8)
-            if len(ground)!=SHAPE[0]*SHAPE[1] or not np.isin(ground,[0,1,2]).all():
+            if len(ground)!=self.shape[0]*self.shape[1] or not np.isin(ground,[0,1,2]).all():
                 raise ValueError('invalid ground-band grid')
-            self.ground_states=ground.reshape(SHAPE[:2])
+            self.ground_states=ground.reshape(self.shape[:2])
             self.ground_projection_id=hashlib.sha256(ground.tobytes()).hexdigest()
             if platform=='dog':
                 self.blocked[:]=True;self.physical[:]=True
                 for mask,radius in ((self.blocked,.65),(self.physical,.35)):
-                    mask[:,:,1]=inflate((self.ground_states!=1)[:,:,None],radius,CELL,vertical_radius=0)[:,:,0]
-        suffix='_known_0p3.bin'
-        sidecar=Path(str(filename)[:-len(suffix)]+'_metadata.json') if str(filename).endswith(suffix) else None
-        if sidecar is not None and sidecar.exists():
-            metadata=json.loads(sidecar.read_text(encoding='utf-8'))
+                    mask[:,:,1]=inflate((self.ground_states!=1)[:,:,None],radius,self.cell,vertical_radius=0)[:,:,0]
+        if metadata:
             guard_id=metadata.get('safety_guard_sha256')
             if guard_id:
                 guard_path=Path(str(filename)[:-len(suffix)]+'_safety_guard.npz')
@@ -187,20 +216,23 @@ class GridMap:
                     raise ValueError('candidate grid does not match safety metadata')
                 with np.load(guard_path,allow_pickle=False) as guard:
                     data=guard['dog' if platform=='dog' else 'drone']
-                    expected=SHAPE[:2] if platform=='dog' else SHAPE
+                    expected=self.shape[:2] if platform=='dog' else self.shape
                     if data.shape!=expected or not np.isin(data,[0,1]).all():raise ValueError('invalid safety guard')
                     if platform=='dog':
-                        self.safety_guard=np.zeros(SHAPE,dtype=bool);self.safety_guard[:,:,1]=data.astype(bool)
+                        self.safety_guard=np.zeros(self.shape,dtype=bool);self.safety_guard[:,:,1]=data.astype(bool)
                     else:self.safety_guard=data.astype(bool)
                 self.blocked |= self.safety_guard;self.physical |= self.safety_guard
                 contract='uav-dog-geometry-v1:'+':'.join((self.known_grid_id,self.ground_projection_id,guard_id,metadata['world_sha256']))
+                if metadata.get('grid_contract') == 2:
+                    grid_layout = json.dumps([self.origin.tolist(), self.shape, self.cell], separators=(',', ':'))
+                    contract = 'uav-dog-geometry-v2:' + contract + ':' + grid_layout
                 self.map_id=hashlib.sha256(contract.encode()).hexdigest()
 
     def index(self, point):
-        return tuple(np.floor((np.asarray(point)-ORIGIN)/CELL).astype(int))
+        return tuple(np.floor((np.asarray(point)-self.origin)/self.cell).astype(int))
 
     def valid_index(self, i):
-        return all(0 <= j < n for j,n in zip(i,SHAPE))
+        return all(0 <= j < n for j,n in zip(i,self.shape))
 
     def safe(self, point, physical=False):
         i = self.index(point)
@@ -238,7 +270,7 @@ class GridMap:
 
     def line_free(self,a,b,blocked):
         """Continuous-endpoint supercover; includes every touched edge cell."""
-        a=(np.array(a)-ORIGIN)/CELL;b=(np.array(b)-ORIGIN)/CELL
+        a=(np.array(a)-self.origin)/self.cell;b=(np.array(b)-self.origin)/self.cell
         cur=np.floor(a).astype(int).tolist();end=np.floor(b).astype(int).tolist()
         delta=b-a;step=[int(v>0)-int(v<0) for v in delta]
         tmax=[((cur[i]+(1 if step[i]>0 else 0)-a[i])/delta[i]) if step[i] else math.inf for i in range(3)]
@@ -268,11 +300,11 @@ class GridMap:
             # The other vehicle is stationary while the mission lease is
             # held. Rasterize its body plus both-vehicle tracking clearance.
             for centre,radius in obstacles:
-                lo=np.maximum(0,np.floor((np.array(centre)-radius-ORIGIN)/CELL).astype(int)-1)
-                hi=np.minimum(SHAPE,np.ceil((np.array(centre)+radius-ORIGIN)/CELL).astype(int)+1)
+                lo=np.maximum(0,np.floor((np.array(centre)-radius-self.origin)/self.cell).astype(int)-1)
+                hi=np.minimum(self.shape,np.ceil((np.array(centre)+radius-self.origin)/self.cell).astype(int)+1)
                 if np.any(hi<=lo): continue
                 coords=np.ogrid[tuple(slice(int(a),int(b)) for a,b in zip(lo,hi))]
-                mask=sum((ORIGIN[i]+(coords[i]+.5)*CELL-centre[i])**2 for i in range(3)) <= (radius+CELL*math.sqrt(3)/2)**2
+                mask=sum((self.origin[i]+(coords[i]+.5)*self.cell-centre[i])**2 for i in range(3)) <= (radius+self.cell*math.sqrt(3)/2)**2
                 region=tuple(slice(int(a),int(b)) for a,b in zip(lo,hi))
                 blocked[region] |= mask
             if blocked[si] or blocked[gi]: raise ValueError("start or goal too close to the other robot")
@@ -284,11 +316,11 @@ class GridMap:
             # Checked continuous segments and horizontal-layer searches avoid
             # spending the 3D search budget on large, mostly open volumes.
             # Every ascent, descent and corner connection uses the SAME mask.
-            levels=sorted(range(4,32),key=lambda k:abs((k+.5)*CELL-start[2])+abs((k+.5)*CELL-target[2]))
+            levels=sorted(self.flight_layers,key=lambda k:abs((k+.5)*self.cell-start[2])+abs((k+.5)*self.cell-target[2]))
             columns=[];candidates=[]
             for k in levels:
                 if stop():raise ValueError('planning cancelled or timed out')
-                z=(k+.5)*CELL;a=[start[0],start[1],z];b=[target[0],target[1],z]
+                z=(k+.5)*self.cell;a=[start[0],start[1],z];b=[target[0],target[1],z]
                 if not self.line_free(start,a,blocked) or not self.line_free(b,target,blocked):continue
                 columns.append((k,a,b))
                 if self.line_free(a,b,blocked):candidates.append([list(start),a,b,list(target)])
@@ -296,14 +328,14 @@ class GridMap:
                 route=min(candidates,key=lambda p:sum(math.dist(a,b) for a,b in zip(p[:-1],p[1:])))
                 return self.shorten_checked(route,blocked,stop)
             for k,a,b in columns[:4]:
-                route,reason=plan_3d.astar(blocked[:,:,k:k+1],(si[0],si[1],0),(gi[0],gi[1],0),CELL,
+                route,reason=plan_3d.astar(blocked[:,:,k:k+1],(si[0],si[1],0),(gi[0],gi[1],0),self.cell,
                                           ground=True,should_stop=stop)
                 if route is None:continue
                 route=simplify_grid_path(route,blocked[:,:,k:k+1],should_stop=stop)
-                points=[list(start),a]+[[ORIGIN[0]+(i+.5)*CELL,ORIGIN[1]+(j+.5)*CELL,(k+.5)*CELL] for i,j,_ in route]+[b,list(target)]
+                points=[list(start),a]+[[self.origin[0]+(i+.5)*self.cell,self.origin[1]+(j+.5)*self.cell,(k+.5)*self.cell] for i,j,_ in route]+[b,list(target)]
                 if all(self.line_free(u,v,blocked) for u,v in zip(points[:-1],points[1:])):
                     return self.shorten_checked(points,blocked,stop)
-        indices,reason = plan_3d.astar(blocked,si,gi,CELL,
+        indices,reason = plan_3d.astar(blocked,si,gi,self.cell,
                                      ground=self.platform=="dog",should_stop=stop)
         if indices is None:
             raise ValueError(str(reason))
@@ -318,7 +350,7 @@ class GridMap:
                 if np.any(b-a != c-b): kept.append(indices[i])
             if len(indices)>1: kept.append(indices[-1])
             indices = kept
-        path = [(ORIGIN+(np.asarray(i)+.5)*CELL).tolist() for i in indices]
+        path = [(self.origin+(np.asarray(i)+.5)*self.cell).tolist() for i in indices]
         # Exact endpoints and subcell connections are checked, not snapped.
         path = [list(start)]+path+[list(target)]
         # Cell centres near the actual start/goal are not real corners. A
@@ -347,14 +379,14 @@ class GridMap:
 
     def view(self, z):
         k = int(self.index([0,0,z])[2])
-        if not 0<=k<SHAPE[2]: raise ValueError("height outside map")
+        if not 0<=k<self.shape[2]: raise ValueError("height outside map")
         raw=self.states[:,:,k]
         clearance_available=self.platform!='dog' or k==1
         ground_view=self.platform=='dog' and k==1 and self.ground_states is not None
         shown=self.ground_states if ground_view else raw
         layer_kind='ground_band' if ground_view else 'voxel_slice' if clearance_available else 'unavailable'
-        same_occ=inflate((shown==2)[:,:,None],.35 if self.platform=='dog' else .65,CELL,vertical_radius=0)[:,:,0]
-        same_unknown=inflate((shown==0)[:,:,None],.35 if self.platform=='dog' else .65,CELL,vertical_radius=0)[:,:,0]
+        same_occ=inflate((shown==2)[:,:,None],.35 if self.platform=='dog' else .65,self.cell,vertical_radius=0)[:,:,0]
+        same_unknown=inflate((shown==0)[:,:,None],.35 if self.platform=='dog' else .65,self.cell,vertical_radius=0)[:,:,0]
         # Exclusive display reasons on raw free cells: body, unknown in this
         # slice, other-height/boundary body clearance, tracking reserve.
         reason=np.zeros(raw.shape,dtype=np.uint8)
@@ -365,16 +397,17 @@ class GridMap:
         if getattr(self,'safety_guard',None) is not None:
             reason[(shown==1)&self.safety_guard[:,:,k]]=5
         if not clearance_available:reason[:]=0
-        return {"map_id":self.map_id,"known_grid_id":getattr(self,'known_grid_id',self.map_id),"map_source":getattr(self,'map_source','sensor_octomap'),"frame":"map","cell":CELL,
-                "origin":ORIGIN.tolist(),"width":SHAPE[0],"height":SHAPE[1],
-                "platform":self.platform,"slice_index":k,"slice_bounds":[k*CELL,(k+1)*CELL],
+        return {"map_id":self.map_id,"known_grid_id":getattr(self,'known_grid_id',self.map_id),"map_source":getattr(self,'map_source','sensor_octomap'),"frame":"map","cell":self.cell,
+                "origin":self.origin.tolist(),"width":self.shape[0],"height":self.shape[1],
+                "grid_shape":list(self.shape),"height_limits_m":self.height_limits,
+                "platform":self.platform,"slice_index":k,"slice_bounds":[k*self.cell,(k+1)*self.cell],
                 "ground_projection_id":self.ground_projection_id,
                 "clearance_available":clearance_available,
                 "planning_layer_kind":layer_kind,
-                "planning_layer_bounds_m":[.15,.90] if ground_view else [k*CELL,(k+1)*CELL] if clearance_available else None,
+                "planning_layer_bounds_m":[.15,.90] if ground_view else [k*self.cell,(k+1)*self.cell] if clearance_available else None,
                 "planning_states":shown.T.ravel().tolist(),
                 "ground_band_m":[.15,.90] if getattr(self,'ground_states',None) is not None else None,
-                "slice_center":(k+.5)*CELL,"planning_radius":self.radius,
+                "slice_center":(k+.5)*self.cell,"planning_radius":self.radius,
                 "physical_radius":.35 if self.platform=='dog' else .65,
                 "reason_labels":{"1":"机体净空：本层障碍","2":"机体净空：本层未知",
                                  "3":"机体净空：地图边界" if ground_view else "机体净空：其他高度或地图边界","4":"跟踪与规划余量",

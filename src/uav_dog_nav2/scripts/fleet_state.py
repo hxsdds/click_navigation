@@ -66,7 +66,7 @@ def obstacle_summary(grid, pose):
         cells = np.column_stack((cells, np.full(len(cells), 1)))
     else:
         cells = np.argwhere(grid.states[sx, sy, sz] == 2) + low
-    centers = ORIGIN + (cells + .5) * CELL
+    centers = getattr(grid, "origin", ORIGIN) + (cells + .5) * CELL
     distances = np.linalg.norm(centers - search_position, axis=1)
     for index in np.argsort(distances)[:MAX_STATIC_CELLS]:
         if distances[index] > radius:

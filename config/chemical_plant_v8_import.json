@@ -1,0 +1,17 @@
+{
+  "source_sha256": "39f8976e5bb4bd9fcfef7ab55113421830f77d3a073d602b14a7bc9a2fe94158",
+  "ground_collision": "/ground/link/collision",
+  "drop_visual_models": [
+    "road_main_ew", "road_access_ns", "road_branch_ns",
+    "container_1_door", "container_2_door", "container_3_door", "container_4_door",
+    "container_5_door", "container_6_door", "container_7_door", "container_8_door",
+    "uav_pad", "uav_mark_h1", "uav_mark_h2", "uav_mark_h3",
+    "source_S1_marker", "source_S2_marker", "source_S3_marker"
+  ],
+  "sites": {
+    "dog": {"spawn": [74, 74, 0], "goal": [74.9, 74]},
+    "uav1": {"spawn": [81, 74], "goal": [81, 74.45, 2.7]},
+    "uav2": {"spawn": [87, 74], "goal": [87, 74.45, 2.7]},
+    "uav3": {"spawn": [93, 74], "goal": [93, 74.45, 2.7]}
+  }
+}

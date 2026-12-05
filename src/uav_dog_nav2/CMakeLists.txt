@@ -9,6 +9,8 @@ install(FILES
   scripts/dynamic_navigation.py
   scripts/fleet_coordination.py
   scripts/fleet_state.py
+  scripts/navigation_workers.py
+  scripts/static_sensor_geometry.py
   DESTINATION lib/${PROJECT_NAME}
 )
 ament_package()
